@@ -111,7 +111,9 @@ internal sealed class ServerSettingsService(
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
-        var snapshot = await store.UpdateAsync(state =>
+        var existing = await store.ReadAsync(state => state.ServerSettings is { Initialized: true } settings
+            ? ToSnapshot(settings) : null, cancellationToken);
+        var snapshot = existing ?? await store.UpdateAsync(state =>
         {
             if (state.ServerSettings is null || !state.ServerSettings.Initialized)
             {

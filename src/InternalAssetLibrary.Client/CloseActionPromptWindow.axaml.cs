@@ -48,12 +48,12 @@ public sealed partial class CloseActionPromptWindow : Window
 
     private void OnKeyDown(object? sender, KeyEventArgs eventArgs)
     {
-        if (eventArgs.Key == Key.Enter)
+        if (ShortcutRuntime.Matches("dialog.confirm",eventArgs))
         {
             Confirm_OnClick(sender, new RoutedEventArgs());
             eventArgs.Handled = true;
         }
-        else if (eventArgs.Key == Key.Escape)
+        else if (ShortcutRuntime.Matches("dialog.cancel",eventArgs))
         {
             Close(null);
             eventArgs.Handled = true;

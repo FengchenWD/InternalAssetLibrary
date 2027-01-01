@@ -26,7 +26,7 @@ internal static class AssetDerivativeEndpoints
         IAppDataStore store)
     {
         var identity = AccessControl.RequirePermission(context, PermissionNames.BrowseAssets);
-        var result = await store.ReadAsync(state =>
+        var result = await store.ProjectAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             ApiCommon.RequirePermission(current, PermissionNames.BrowseAssets);
@@ -45,7 +45,7 @@ internal static class AssetDerivativeEndpoints
     {
         var parsedKind = ParseKind(kind);
         var identity = AccessControl.RequirePermission(context, PermissionNames.PreviewAssets);
-        var target = await store.ReadAsync(state =>
+        var target = await store.ProjectAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             ApiCommon.RequirePermission(current, PermissionNames.PreviewAssets);
@@ -110,7 +110,7 @@ internal static class AssetDerivativeEndpoints
             throw new ApiException(StatusCodes.Status413PayloadTooLarge, "derivative_too_large", "派生文件超过服务器限制。");
         }
 
-        var target = await store.ReadAsync(state =>
+        var target = await store.ProjectAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             var asset = OwnedActiveAsset(state, current, assetId);
@@ -259,6 +259,8 @@ internal static class AssetDerivativeEndpoints
         Guid assetId,
         string kind,
         RetryAssetDerivativeRequest request,
+        ServerSettingsService settings,
+        MigrationProtection protection,
         HttpContext context,
         IAppDataStore store,
         ObjectDeletionOutbox objectDeletions,
@@ -283,6 +285,14 @@ internal static class AssetDerivativeEndpoints
             }
 
             var derivative = AssetDerivativeRules.Select(asset, parsedKind);
+            if (request.ServerBackfill)
+            {
+                if (!protection.BusinessTasksEnabled || !settings.Current.DerivativesEnabled)
+                    throw new ApiException(409, "backfill_disabled", "服务器缩略图回填已暂停。");
+                if (asset.OriginalMissing || derivative.AssetVersionId != asset.CurrentVersionId ||
+                    derivative.State != DerivativeState.Failed)
+                    throw new ApiException(409, "backfill_conflict", "原件缺失或缩略图状态已变化，请刷新后再试。");
+            }
             var staleKeys = string.IsNullOrWhiteSpace(derivative.ObjectKey)
                 ? []
                 : objectDeletions.Enqueue(state, [derivative.ObjectKey], DateTimeOffset.UtcNow);

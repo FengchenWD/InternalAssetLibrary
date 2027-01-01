@@ -1,56 +1,35 @@
-using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
 using Avalonia.Input;
 using Avalonia.Interactivity;
-using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace InternalAssetLibrary.Client.Services;
 
 internal static class WindowsImeCompatibility
 {
-    private const uint InputLanguageChangedMessage = 0x0051;
     private static IDisposable? _focusRegistration;
-
-    public static void Initialize()
+    private sealed class SearchState { public int Generation; }
+    private static readonly ConditionalWeakTable<TextBox,SearchState> Searches=new();
+    public static void Initialize() => _focusRegistration ??= InputElement.GotFocusEvent.AddClassHandler<TextBox>(
+        static (box, _) => InputMethod.SetIsInputMethodEnabled(box,true), RoutingStrategies.Bubble,handledEventsToo:true);
+    // The platform owns composition/candidate/Enter. Do not synthesize input-language changes.
+    public static bool IsComposing(TextBox box) => box.GetVisualDescendants().OfType<TextPresenter>()
+        .Any(presenter => !string.IsNullOrEmpty(presenter.PreeditText));
+    public static void DeferSearch(TextBox box,Action apply)
     {
-        _focusRegistration ??= InputElement.GotFocusEvent.AddClassHandler<TextBox>(
-            static (textBox, _) =>
-            {
-                InputMethod.SetIsInputMethodEnabled(textBox, true);
-                if (OperatingSystem.IsWindows())
-                {
-                    Dispatcher.UIThread.Post(RebindFocusedWindow, DispatcherPriority.Input);
-                }
-            },
-            RoutingStrategies.Bubble,
-            handledEventsToo: true);
-    }
-
-    private static void RebindFocusedWindow()
-    {
-        var focusedWindow = GetFocus();
-        if (focusedWindow == IntPtr.Zero)
+        var state=Searches.GetValue(box,_=>new SearchState());var generation=++state.Generation;
+        _ = ApplyAfterCommitAsync();
+        async Task ApplyAfterCommitAsync()
         {
-            return;
+            try
+            {
+                await Task.Delay(180);
+                while(state.Generation==generation && IsComposing(box)) await Task.Delay(50);
+                if(state.Generation==generation && box.GetVisualRoot() is not null) apply();
+            }
+            catch(Exception error) { ClientDiagnostics.WriteException("search-composition",error,isFatal:false); }
         }
-
-        _ = SendMessageW(
-            focusedWindow,
-            InputLanguageChangedMessage,
-            IntPtr.Zero,
-            GetKeyboardLayout(0));
     }
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetFocus();
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetKeyboardLayout(uint threadId);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr SendMessageW(
-        IntPtr windowHandle,
-        uint message,
-        IntPtr wordParameter,
-        IntPtr longParameter);
 }

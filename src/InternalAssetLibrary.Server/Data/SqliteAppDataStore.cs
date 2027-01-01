@@ -24,6 +24,7 @@ internal sealed class SqliteAppDataStore : IAppDataStore, ISqliteBackupSource, I
         Converters = { new JsonStringEnumConverter() }
     };
     private readonly ILogger<SqliteAppDataStore> _logger;
+    private readonly HashSet<string> _deleting = new(StringComparer.Ordinal);
     private AppState? _state;
     private long _revision;
 
@@ -124,6 +125,48 @@ internal sealed class SqliteAppDataStore : IAppDataStore, ISqliteBackupSource, I
         }
     }
 
+    public async Task<TResult> ProjectAsync<TResult>(
+        Func<AppState, TResult> project, CancellationToken cancellationToken = default)
+    {
+        // Writers commit by swapping a cloned state. Keep a snapshot for the duration of this query.
+        AppState snapshot;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            EnsureInitialized();
+            snapshot = _state!;
+        }
+        finally { _gate.Release(); }
+        cancellationToken.ThrowIfCancellationRequested();
+        return project(snapshot);
+    }
+
+    // Reserve the exact object key under the same gate that publishes writes.
+    // Unrelated reads and writes can proceed while the object store is slow.
+    internal async Task DeleteUnreferencedAsync(string key, DateTimeOffset? pendingSince,
+        Func<CancellationToken, Task> delete, CancellationToken token)
+    {
+        await _gate.WaitAsync(token);
+        try
+        {
+            EnsureInitialized();
+            if (pendingSince.HasValue && !_state!.PendingObjectDeletions.Any(item =>
+                item.ObjectKey == key && item.ProviderUploadId is null && item.CreatedAt == pendingSince))
+                throw new IOException("Pending deletion changed.");
+            if (Services.ObjectDeletionOutbox.IsReferenced(_state!, key) || !_deleting.Add(key))
+                throw new IOException("Object referenced or deletion in progress.");
+        }
+        finally { _gate.Release(); }
+
+        try { await delete(token); }
+        finally
+        {
+            await _gate.WaitAsync(CancellationToken.None);
+            try { _deleting.Remove(key); }
+            finally { _gate.Release(); }
+        }
+    }
+
     public async Task<TResult> UpdateAsync<TResult>(
         Func<AppState, TResult> update,
         CancellationToken cancellationToken = default)
@@ -136,6 +179,9 @@ internal sealed class SqliteAppDataStore : IAppDataStore, ISqliteBackupSource, I
             var working = Clone(_state!);
             var result = update(working);
             AtomicJsonDataStore.Normalize(working);
+            foreach (var key in _deleting)
+                if (Services.ObjectDeletionOutbox.IsReferenced(working, key))
+                    throw new Security.ApiException(409, "object_cleanup_busy", "该文件正在清理，请刷新后重试。");
             var nextRevision = checked(_revision + 1);
 
             await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -151,6 +197,13 @@ internal sealed class SqliteAppDataStore : IAppDataStore, ISqliteBackupSource, I
         {
             _gate.Release();
         }
+    }
+
+    public async Task<TResult> ReadLockedAsync<TResult>(Func<AppState,Task<TResult>> read,CancellationToken cancellationToken=default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try{EnsureInitialized();return await read(Clone(_state!));}
+        finally{_gate.Release();}
     }
 
     public async Task<SqliteBackupResult> CreateVerifiedBackupAsync(

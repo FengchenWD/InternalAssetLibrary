@@ -11,10 +11,7 @@
   <Grid RowDefinitions="Auto,Auto,Auto" Margin="24" RowSpacing="18">
     <StackPanel>
       <TextBlock Text="修改音频分类" Classes="sectionTitle" />
-      <TextBlock Text="仅修改素材元数据，不会更改原文件、标签、备注或标记。"
-                 Classes="muted"
-                 Margin="0,5,0,0"
-                 TextWrapping="Wrap" />
+      
     </StackPanel>
     <ComboBox x:Name="CategoryPicker" Grid.Row="1">
       <ComboBoxItem Content="BGM" />

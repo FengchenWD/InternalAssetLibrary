@@ -124,7 +124,10 @@ public sealed record ApiPublicUserProfile(
     DateTimeOffset CreatedAt,
     IReadOnlyDictionary<string, int> AssetCounts);
 
-public sealed record ApiPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int Total);
+public sealed record ApiPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int Total)
+{
+    public int FilterVersion { get; init; }
+}
 
 public sealed record ApiUserListQuery(string? Search = null, int Page = 1, int PageSize = 30);
 
@@ -153,7 +156,8 @@ public sealed record ApiAsset(
     DateTimeOffset? PurgeAfter,
     AssetDerivativesInfo? Derivatives = null,
     double? DurationSeconds = null,
-    Guid? FolderId = null);
+    Guid? FolderId = null,
+    string? OriginalAvailability = null);
 
 public sealed record ApiAssetFolder(
     Guid Id,
@@ -190,7 +194,9 @@ public sealed record ApiAssetListQuery(
     DateTimeOffset? UploadedTo = null,
     Guid? FolderId = null,
     bool IncludeDescendantFolders = true,
-    bool RootOnly = false);
+    bool RootOnly = false,
+    bool AudioOnly = false,
+    string[]? AnyTags = null);
 
 public sealed record ApiRecycleBinListQuery(
     string? Search = null,
@@ -263,7 +269,7 @@ public enum ApiProfileGender
     Custom
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter<ApiAssetCategory>))]
+[JsonConverter(typeof(ApiAssetCategoryJsonConverter))]
 public enum ApiAssetCategory
 {
     [JsonStringEnumMemberName("bgm")]

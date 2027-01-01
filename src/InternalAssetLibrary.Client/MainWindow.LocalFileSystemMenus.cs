@@ -11,6 +11,7 @@ public sealed partial class MainWindow
 
     private ContextMenu CreateLocalAssetContextMenu(AssetCardViewModel asset)
     {
+        if (_isLocalBatchMode && SelectedLocalBatchAssets().Length > 1) return CreateLocalBatchContextMenu();
         var canAccessFile = asset.IsAvailable && File.Exists(asset.FullPath);
         var openFileItem = new MenuItem
         {
@@ -55,6 +56,10 @@ public sealed partial class MainWindow
         {
             ItemsSource = new object[]
             {
+                WorkspaceMenuItem("详情", asset, edit: false, details: true),
+                WorkspaceMenuItem("编辑", asset, edit: true),
+                WorkspaceMenuItem("在播放器中打开", asset, edit: false),
+                new Separator(),
                 openFileItem,
                 editTagsItem,
                 openLocationItem,
@@ -138,8 +143,9 @@ public sealed partial class MainWindow
     private void SelectLocalAssetForContextMenu(AssetCardViewModel asset)
     {
         ResetPendingDragGesture();
+        if (!asset.IsBatchSelected) ClearBrowserChecks();
         CloseLocalImagePreview();
-        CommitHoverDetailSelection();
+        CancelPendingHover();
         if (_selectedLocalAsset?.Id != asset.Id)
         {
             SelectLocalAsset(asset);

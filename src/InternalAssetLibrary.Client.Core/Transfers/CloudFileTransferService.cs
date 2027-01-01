@@ -168,7 +168,8 @@ public sealed class CloudFileTransferService
         ApiAsset? asset;
         try { asset = await _apiClient.GetAssetAsync(resume.AssetId, token).ConfigureAwait(false); }
         catch (AssetLibraryApiException exception) when (exception.StatusCode == System.Net.HttpStatusCode.NotFound) { asset = null; }
-        if (asset?.HasOriginal != true)
+        // Missing originals retain their committed metadata; they are not pending uploads.
+        if (asset?.HasOriginal != true && asset?.OriginalAvailability != "missing")
         {
             try { await _apiClient.AbortDirectUploadAsync(resume.SessionId, token).ConfigureAwait(false); }
             catch (AssetLibraryApiException exception) when (IsStaleDirectUpload(exception.StatusCode)) { }
@@ -822,7 +823,8 @@ public sealed class CloudFileTransferService
         // If the server cannot confirm the state, leave it for a later explicit cleanup.
         try
         {
-            if ((await _apiClient.GetAssetAsync(assetId, CancellationToken.None).ConfigureAwait(false)).HasOriginal) return;
+            var asset = await _apiClient.GetAssetAsync(assetId, CancellationToken.None).ConfigureAwait(false);
+            if (asset.HasOriginal || asset.OriginalAvailability == "missing") return;
         }
         catch { return; }
         try

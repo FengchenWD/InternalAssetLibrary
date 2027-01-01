@@ -15,9 +15,10 @@ public sealed class CloudAssetCardViewModel : INotifyPropertyChanged, IDisposabl
     private double _cardWidth = 218;
     private bool _disposed;
 
-    public CloudAssetCardViewModel(ApiAsset asset)
+    public CloudAssetCardViewModel(ApiAsset asset, string? folderPath = null)
     {
         Asset = asset;
+        FolderPath = folderPath ?? UiLocalization.Text("云端素材");
         UiLocalization.Register(this, static value => value.RefreshLocalization());
     }
 
@@ -31,14 +32,24 @@ public sealed class CloudAssetCardViewModel : INotifyPropertyChanged, IDisposabl
 
     public string Extension => Asset.Extension.TrimStart('.').ToUpperInvariant();
 
+    public string CardSecondaryLabel => DateLabel + (Asset.Tags.Count > 0 ? " · " + TagsLabel : "");
+
     public string CategoryLabel => UiLocalization.Text(Asset.Category switch
     {
-        ApiAssetCategory.Bgm => "BGM",
-        ApiAssetCategory.SoundEffect => "音效",
+        ApiAssetCategory.Bgm => "音频",
+        ApiAssetCategory.SoundEffect => "音频",
         ApiAssetCategory.Image => "图片",
         ApiAssetCategory.Video => "视频",
         _ => "素材"
     });
+
+    public string FolderPath { get; }
+
+    public string TypeLabel => CategoryLabel;
+
+    public string AddedLabel => Asset.UploadedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+
+    public string DateLabel => AddedLabel[..10];
 
     public string SizeLabel => FormatSize(Asset.SizeBytes);
 
@@ -57,9 +68,37 @@ public sealed class CloudAssetCardViewModel : INotifyPropertyChanged, IDisposabl
         ? UiLocalization.Text("未添加标签")
         : string.Join("  ·  ", Asset.Tags);
 
-    public string StatusLabel => UiLocalization.Text(Asset.HasOriginal ? "可下载" : "等待上传");
+    public string PreviewKey => $"cloud:{Id:N}:{Asset.CurrentVersionId:N}";
+    private string _transferHint = "";
+    internal void SetTransferHint(string hint)
+    {
+        if (_transferHint == hint) return;
+        _transferHint = hint;
+        RefreshPreviewStatus();
+    }
+    public string StatusLabel => UiLocalization.Text(Asset.OriginalAvailability == "missing" ? "文件丢失" :
+        !Asset.HasOriginal ? "待上传" : AssetPreviewStatus.Label(PreviewKey, PreviewKey,
+            _transferHint.Length > 0 ? _transferHint : "可下载"));
+
+    public bool IsAudio => Asset.Category is ApiAssetCategory.Bgm or ApiAssetCategory.SoundEffect;
+    public string PrimaryMetric => HasDuration ? DurationLabel : IsTimedMedia ? "--:--" : SizeLabel;
+    public string Caption => Extension + (IsTimedMedia ? "  ·  " + SizeLabel : "") +
+        (Asset.Tags.Count > 0 ? "  ·  " + TagsLabel : "");
+    public string FullInfo => Name + "\n" + FolderPath + "\n" + SizeLabel + " · " + StatusLabel + " · " + UploaderLabel;
+    public string Alert => StatusLabel == UiLocalization.Text("可下载") ? "↓" : StatusLabel;
+    public bool HasAlert => Alert.Length > 0;
+    internal void RefreshPreviewStatus()
+    {
+        foreach (var name in new[] { nameof(StatusLabel), nameof(Alert), nameof(HasAlert), nameof(FullInfo) })
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
+
+    public int NameSpan => IsAudio ? 1 : 2;
+    public double WaveDuration => Asset.DurationSeconds ?? 0;
 
     public Bitmap? Thumbnail => _thumbnail;
+
+    internal string? ThumbnailCachePath { get; private set; }
 
     public bool HasThumbnail => _thumbnail is not null;
 
@@ -73,6 +112,8 @@ public sealed class CloudAssetCardViewModel : INotifyPropertyChanged, IDisposabl
         : Stretch.UniformToFill;
 
     public string DurationLabel => FormatDuration(Asset.DurationSeconds);
+
+    public bool HasDuration => Asset.DurationSeconds is >= 0;
 
     public bool IsSelected
     {
@@ -123,17 +164,17 @@ public sealed class CloudAssetCardViewModel : INotifyPropertyChanged, IDisposabl
         }
     }
 
-    public void SetThumbnail(Bitmap thumbnail)
+    public void SetThumbnail(Bitmap? thumbnail, string? cachePath = null)
     {
-        ArgumentNullException.ThrowIfNull(thumbnail);
         if (_disposed)
         {
-            thumbnail.Dispose();
+            thumbnail?.Dispose();
             return;
         }
 
         var previous = _thumbnail;
         _thumbnail = thumbnail;
+        ThumbnailCachePath = cachePath;
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasThumbnail)));
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShowPlaceholder)));
@@ -189,6 +230,7 @@ public sealed class CloudAssetCardViewModel : INotifyPropertyChanged, IDisposabl
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CategoryLabel)));
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(TagsLabel)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CardSecondaryLabel)));
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(StatusLabel)));
     }
 }
@@ -308,8 +350,8 @@ public sealed class RecycleBinAssetViewModel : INotifyPropertyChanged
 
     public string CategoryLabel => UiLocalization.Text(Asset.Category switch
     {
-        ApiAssetCategory.Bgm => "BGM",
-        ApiAssetCategory.SoundEffect => "音效",
+        ApiAssetCategory.Bgm => "音频",
+        ApiAssetCategory.SoundEffect => "音频",
         ApiAssetCategory.Image => "图片",
         ApiAssetCategory.Video => "视频",
         _ => "素材"

@@ -219,6 +219,7 @@ internal static class TeamLutEndpoints
         ILibraryChangeNotifier changes)
     {
         var identity = AccessControl.RequireUser(context);
+        var expectedVersion = SourceReplacementConcurrency.ExpectedVersion(context);
         var fileName = ValidateFileName(context.Request.Query["fileName"]);
         var sizeBytes = ParsePositiveInt64(context.Request.Query["sizeBytes"], "LUT 文件大小无效。");
         var sha256 = ValidateSha256(context.Request.Query["sha256"]);
@@ -232,6 +233,7 @@ internal static class TeamLutEndpoints
         {
             var current = ApiCommon.CurrentUser(state, identity);
             var lut = OwnedActiveLut(state, current, lutId, PermissionNames.EditOwnAssets);
+            SourceReplacementConcurrency.RequireVersion(lut.CurrentVersionId, expectedVersion);
             if (!lut.HasContent)
             {
                 throw Conflict("lut_content_missing", "LUT 尚无原文件，请先完成首次上传。");
@@ -264,6 +266,7 @@ internal static class TeamLutEndpoints
                 {
                     throw Conflict("lut_changed_during_upload", "上传期间 LUT 版本已变化，请刷新后重试。");
                 }
+                SourceReplacementConcurrency.RequireVersion(lut.CurrentVersionId, expectedVersion);
 
                 var staleKeys = objectDeletions.Enqueue(state, [lut.ObjectKey], DateTimeOffset.UtcNow);
                 lut.CurrentVersionId = target.NewVersionId;
@@ -288,7 +291,7 @@ internal static class TeamLutEndpoints
         {
             if (!committed)
             {
-                await TryDeleteAsync(objects, write.ObjectKey);
+                await SourceReplacementConcurrency.DiscardUncommittedAsync(store, objects, write.ObjectKey);
             }
         }
     }
@@ -340,9 +343,9 @@ internal static class TeamLutEndpoints
         ILibraryChangeNotifier changes)
     {
         var identity = AccessControl.RequireUser(context);
-        var retentionDays = Math.Clamp(configuration.GetValue("Library:RecycleRetentionDays", 15), 1, 365);
         var result = await store.UpdateAsync(state =>
         {
+            var retentionDays = ApiCommon.RecycleDays(state, configuration.GetValue("Library:RecycleRetentionDays", 15));
             var current = ApiCommon.CurrentUser(state, identity);
             var lut = OwnedActiveLut(state, current, lutId, PermissionNames.DeleteOwnAssets);
             lut.State = Data.TeamLutState.Recycled;

@@ -16,6 +16,13 @@ internal static class AuthProfileEndpoints
         app.MapPost("/api/auth/logout", LogoutAsync);
         app.MapPost("/api/auth/change-password", ChangePasswordAsync);
 
+        // Identity contract versions are independent of desktop-client minimum versions.
+        // These aliases reuse the same account/session authority and validation logic.
+        app.MapPost("/api/identity/v1/login", LoginAsync).RequireRateLimiting("login");
+        app.MapPost("/api/identity/v1/logout", LogoutAsync);
+        app.MapPost("/api/identity/v1/change-password", ChangePasswordAsync);
+        app.MapGet("/api/identity/v1/me", GetMeAsync);
+
         app.MapGet("/api/me", GetMeAsync);
         app.MapPut("/api/me/profile", UpdateProfileAsync);
         app.MapPut("/api/me/email", BindEmailAsync);
@@ -399,7 +406,7 @@ internal static class AuthProfileEndpoints
         var page = QueryInt(context, "page", 1, 1, 100_000);
         var pageSize = QueryInt(context, "pageSize", 30, 1, 100);
 
-        var result = await store.ReadAsync(state =>
+        var result = await store.ProjectAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             IEnumerable<UserRecord> query = state.Users;
@@ -415,18 +422,16 @@ internal static class AuthProfileEndpoints
                 .ThenBy(user => user.DisplayName)
                 .ThenBy(user => user.Username)
                 .ToList();
-            var items = users.Skip((page - 1) * pageSize).Take(pageSize).Select(user =>
-            {
-                var counts = state.Assets
-                    .Where(asset => asset.UploadedByUserId == user.Id &&
-                        asset.State == AssetState.Active &&
-                        asset.HasOriginal &&
-                        (current.IsAdmin || current.Permissions.Contains(PermissionNames.BrowseAssets)) &&
-                        ApiCommon.CanAccessCategory(current, asset.Category))
-                    .GroupBy(asset => asset.Category)
-                    .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
-                return ApiCommon.ToPublicProfile(user, identity.UserId, counts);
-            }).ToList();
+            var pageUsers = users.Skip((page - 1) * pageSize).Take(pageSize).ToArray();
+            var ids = pageUsers.Select(user => user.Id).ToHashSet();
+            var counts = state.Assets.Where(asset => ids.Contains(asset.UploadedByUserId) &&
+                asset.State == AssetState.Active && asset.HasOriginal &&
+                (current.IsAdmin || current.Permissions.Contains(PermissionNames.BrowseAssets)) &&
+                ApiCommon.CanAccessCategory(current, asset.Category))
+                .ToLookup(asset => asset.UploadedByUserId, asset => asset.Category);
+            var items = pageUsers.Select(user => ApiCommon.ToPublicProfile(user, identity.UserId,
+                counts[user.Id].GroupBy(category => category, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase))).ToList();
             return new PageResult<object>(items, page, pageSize, users.Count);
         }, context.RequestAborted);
         return Results.Ok(result);

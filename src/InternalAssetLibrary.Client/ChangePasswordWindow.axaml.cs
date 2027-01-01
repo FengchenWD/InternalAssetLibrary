@@ -61,12 +61,12 @@ public sealed partial class ChangePasswordWindow : Window
 
     private void ConfirmPasswordBox_OnKeyDown(object? sender, KeyEventArgs eventArgs)
     {
-        if (eventArgs.Key == Key.Enter)
+        if (ShortcutRuntime.Matches("dialog.confirm",eventArgs))
         {
             Save_OnClick(sender, new RoutedEventArgs());
             eventArgs.Handled = true;
         }
-        else if (eventArgs.Key == Key.Escape)
+        else if (ShortcutRuntime.Matches("dialog.cancel",eventArgs))
         {
             Cancel_OnClick(sender, new RoutedEventArgs());
             eventArgs.Handled = true;

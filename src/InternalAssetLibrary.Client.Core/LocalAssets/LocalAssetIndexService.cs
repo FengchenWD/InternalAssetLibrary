@@ -13,6 +13,7 @@ public sealed class LocalAssetIndexService : IDisposable
     private readonly TimeProvider _timeProvider;
     private readonly Func<string, bool> _isContainingStorageAvailable;
     private readonly IRecycleBinFileSystem _recycleBin;
+    private readonly Func<string, (long Length, DateTime LastWriteTimeUtc)> _readFileMetadata;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public LocalAssetIndexService(
@@ -20,12 +21,23 @@ public sealed class LocalAssetIndexService : IDisposable
         TimeProvider? timeProvider = null,
         Func<string, bool>? isContainingStorageAvailable = null,
         IRecycleBinFileSystem? recycleBin = null)
+        : this(store, timeProvider, isContainingStorageAvailable, recycleBin, ReadFileMetadata)
+    {
+    }
+
+    internal LocalAssetIndexService(
+        ILocalAssetCatalogStore store,
+        TimeProvider? timeProvider,
+        Func<string, bool>? isContainingStorageAvailable,
+        IRecycleBinFileSystem? recycleBin,
+        Func<string, (long Length, DateTime LastWriteTimeUtc)> readFileMetadata)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _timeProvider = timeProvider ?? TimeProvider.System;
         _isContainingStorageAvailable =
             isContainingStorageAvailable ?? IsContainingStorageAvailable;
         _recycleBin = recycleBin ?? new WindowsRecycleBinFileSystem();
+        _readFileMetadata = readFileMetadata;
     }
 
     public Task<LocalAssetCatalog> GetCatalogAsync(CancellationToken cancellationToken = default) =>
@@ -41,61 +53,67 @@ public sealed class LocalAssetIndexService : IDisposable
         try
         {
             var catalog = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
-            var existingFolder = catalog.Folders.FirstOrDefault(folder =>
-                PathComparer.Equals(folder.Path, normalizedPath));
-            if (existingFolder is null)
-            {
-                var existingParent = catalog.Folders.FirstOrDefault(folder =>
-                    IsStrictDescendantPath(folder.Path, normalizedPath));
-                if (existingParent is not null)
-                {
-                    throw new InvalidOperationException(
-                        $"不能添加该子文件夹，因为它已经包含在已连接的文件夹“{existingParent.Path}”中。");
-                }
-            }
-
-            var now = _timeProvider.GetUtcNow();
-            var folder = existingFolder ?? new IndexedFolder(
-                Guid.NewGuid(),
-                normalizedPath,
-                isExternalStorage ?? DetectExternalStorage(normalizedPath),
-                IndexedFolderAvailability.Offline,
-                now,
-                null);
-
-            if (isExternalStorage.HasValue && folder.IsExternalStorage != isExternalStorage.Value)
-            {
-                folder = folder with { IsExternalStorage = isExternalStorage.Value };
-            }
-
-            var descendantFolders = catalog.Folders
-                .Where(candidate => candidate.Id != folder.Id &&
-                                    IsStrictDescendantPath(normalizedPath, candidate.Path))
-                .ToArray();
-            if (descendantFolders.Length > 0)
-            {
-                catalog = MergeDescendantRoots(catalog, folder, descendantFolders);
-            }
-
-            LocalAssetIndexResult result;
-            if (!Directory.Exists(normalizedPath))
-            {
-                result = _isContainingStorageAvailable(normalizedPath)
-                    ? BuildMissingFolderResult(catalog, folder, now)
-                    : BuildOfflineResult(catalog, folder, now);
-            }
-            else
-            {
-                result = ScanFolder(catalog, folder, now, cancellationToken);
-            }
-
-            await _store.SaveAsync(result.Catalog, cancellationToken).ConfigureAwait(false);
-            return result;
+            return await IndexFolderLockedAsync(catalog, normalizedPath, isExternalStorage, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             _gate.Release();
         }
+    }
+
+    private async Task<LocalAssetIndexResult> IndexFolderLockedAsync(
+        LocalAssetCatalog catalog, string normalizedPath, bool? isExternalStorage, CancellationToken cancellationToken)
+    {
+        var existingFolder = catalog.Folders.FirstOrDefault(folder =>
+            PathComparer.Equals(folder.Path, normalizedPath));
+        if (existingFolder is null)
+        {
+            var existingParent = catalog.Folders.FirstOrDefault(folder =>
+                IsStrictDescendantPath(folder.Path, normalizedPath));
+            if (existingParent is not null)
+            {
+                throw new InvalidOperationException(
+                    $"不能添加该子文件夹，因为它已经包含在已连接的文件夹“{existingParent.Path}”中。");
+            }
+        }
+
+        var now = _timeProvider.GetUtcNow();
+        var folder = existingFolder ?? new IndexedFolder(
+            Guid.NewGuid(),
+            normalizedPath,
+            isExternalStorage ?? DetectExternalStorage(normalizedPath),
+            IndexedFolderAvailability.Offline,
+            now,
+            null);
+
+        if (isExternalStorage.HasValue && folder.IsExternalStorage != isExternalStorage.Value)
+        {
+            folder = folder with { IsExternalStorage = isExternalStorage.Value };
+        }
+
+        var descendantFolders = catalog.Folders
+            .Where(candidate => candidate.Id != folder.Id &&
+                                IsStrictDescendantPath(normalizedPath, candidate.Path))
+            .ToArray();
+        if (descendantFolders.Length > 0)
+        {
+            catalog = MergeDescendantRoots(catalog, folder, descendantFolders);
+        }
+
+        LocalAssetIndexResult result;
+        if (!Directory.Exists(normalizedPath))
+        {
+            result = _isContainingStorageAvailable(normalizedPath)
+                ? BuildMissingFolderResult(catalog, folder, now)
+                : BuildOfflineResult(catalog, folder, now);
+        }
+        else
+        {
+            result = ScanFolder(catalog, folder, now, cancellationToken);
+        }
+
+        await _store.SaveAsync(result.Catalog, cancellationToken).ConfigureAwait(false);
+        return result;
     }
 
     public async Task<IReadOnlyList<LocalAssetIndexResult>> RefreshAllAsync(
@@ -106,16 +124,16 @@ public sealed class LocalAssetIndexService : IDisposable
         foreach (var folder in catalog.Folders)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var currentCatalog = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
-            if (!currentCatalog.Folders.Any(candidate => candidate.Id == folder.Id))
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                continue;
+                var current = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
+                var active = current.Folders.FirstOrDefault(candidate => candidate.Id == folder.Id);
+                if (active is null) continue;
+                results.Add(await IndexFolderLockedAsync(current, active.Path, active.IsExternalStorage, cancellationToken)
+                    .ConfigureAwait(false));
             }
-
-            results.Add(await IndexFolderAsync(
-                folder.Path,
-                folder.IsExternalStorage,
-                cancellationToken).ConfigureAwait(false));
+            finally { _gate.Release(); }
         }
 
         return results;
@@ -1156,7 +1174,7 @@ public sealed class LocalAssetIndexService : IDisposable
         return new LocalAssetIndexResult(updated, missingFolder, 0, []);
     }
 
-    private static LocalAssetIndexResult ScanFolder(
+    private LocalAssetIndexResult ScanFolder(
         LocalAssetCatalog catalog,
         IndexedFolder folder,
         DateTimeOffset now,
@@ -1201,31 +1219,48 @@ public sealed class LocalAssetIndexService : IDisposable
                     try
                     {
                         var normalizedFilePath = NormalizeFilePath(filePath);
-                        var file = new FileInfo(normalizedFilePath);
-                        if (!file.Exists)
+                        if ((File.GetAttributes(normalizedFilePath) & MediaFileDiscovery.ExcludedAttributes) != 0)
                         {
+                            // Recognized system sidecars must not survive partial-scan fallback
+                            // as stale assets. Only remove their index entry; never touch the file.
+                            foundPaths.Add(normalizedFilePath);
                             continue;
                         }
-
+                        // FileInfo.Exists hides access errors as "missing". Read attributes directly
+                        // so a temporary read failure cannot discard an existing asset's identity.
+                        var metadata = _readFileMetadata(normalizedFilePath);
                         priorAssets.TryGetValue(normalizedFilePath, out var prior);
-                        foundPaths.Add(normalizedFilePath);
                         scannedAssets.Add(new LocalAsset(
                             prior?.Id ?? Guid.NewGuid(),
                             folder.Id,
                             normalizedFilePath,
                             Path.GetRelativePath(folder.Path, normalizedFilePath),
-                            file.Name,
-                            MediaExtensionClassifier.NormalizeExtension(file.Extension),
+                            Path.GetFileName(normalizedFilePath),
+                            MediaExtensionClassifier.NormalizeExtension(normalizedFilePath),
                             mediaType,
-                            file.Length,
-                            new DateTimeOffset(file.LastWriteTimeUtc, TimeSpan.Zero),
+                            metadata.Length,
+                            new DateTimeOffset(metadata.LastWriteTimeUtc, TimeSpan.Zero),
                             prior?.AddedAtUtc ?? now,
                             LocalAssetAvailability.Available,
                             prior?.Tags ?? []));
+                        foundPaths.Add(normalizedFilePath);
+                    }
+                    catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+                    {
+                        // A file removed during enumeration is genuinely gone.
                     }
                     catch (Exception exception) when (IsRecoverableFileSystemException(exception))
                     {
                         issues.Add(new LocalAssetIndexIssue(filePath, exception.Message));
+                        var normalizedFilePath = NormalizeFilePath(filePath);
+                        if (priorAssets.TryGetValue(normalizedFilePath, out var prior) &&
+                            foundPaths.Add(normalizedFilePath))
+                        {
+                            scannedAssets.Add(prior with
+                            {
+                                Availability = LocalAssetAvailability.TemporarilyUnavailable
+                            });
+                        }
                     }
                 }
             }
@@ -1244,7 +1279,7 @@ public sealed class LocalAssetIndexService : IDisposable
                     var normalizedChildDirectory = NormalizeFolderPath(childDirectory);
                     try
                     {
-                        if ((File.GetAttributes(normalizedChildDirectory) & FileAttributes.ReparsePoint) == 0)
+                        if ((File.GetAttributes(normalizedChildDirectory) & MediaFileDiscovery.ExcludedAttributes) == 0)
                         {
                             AddDirectory(
                                 normalizedChildDirectory,
@@ -1826,6 +1861,12 @@ public sealed class LocalAssetIndexService : IDisposable
         return relativePath != ".." &&
                !relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal) &&
                !relativePath.StartsWith($"..{Path.AltDirectorySeparatorChar}", StringComparison.Ordinal);
+    }
+
+    private static (long Length, DateTime LastWriteTimeUtc) ReadFileMetadata(string path)
+    {
+        var file = new FileInfo(path);
+        return (file.Length, file.LastWriteTimeUtc);
     }
 
     private static bool IsContainingStorageAvailable(string path)

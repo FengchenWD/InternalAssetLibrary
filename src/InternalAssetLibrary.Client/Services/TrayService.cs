@@ -17,7 +17,7 @@ public sealed class TrayService : IDisposable
         Application application,
         Window mainWindow,
         WindowIcon icon,
-        string toolTipText = "云汀素材管理工具")
+        string toolTipText = "汀五素材管理器")
     {
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(mainWindow);
@@ -66,6 +66,7 @@ public sealed class TrayService : IDisposable
     public void MinimizeToTray()
     {
         ThrowIfDisposed();
+        WindowLifecycleDiagnostics.Operation("tray.hide",_mainWindow);
         _mainWindow.Hide();
     }
 
@@ -74,17 +75,7 @@ public sealed class TrayService : IDisposable
         ThrowIfDisposed();
         Dispatcher.UIThread.Post(() =>
         {
-            if (!_mainWindow.IsVisible)
-            {
-                _mainWindow.Show();
-            }
-
-            if (_mainWindow.WindowState == WindowState.Minimized)
-            {
-                _mainWindow.WindowState = WindowState.Normal;
-            }
-
-            _mainWindow.Activate();
+            WindowActivationCoordinator.Restore(_mainWindow, "tray.open");
         });
     }
 

@@ -180,9 +180,15 @@ public sealed record ClientSettings
 
     public bool ReduceMotion { get; init; }
 
-    public AssetDisplayMode LocalAssetDisplayMode { get; init; } = AssetDisplayMode.Grid;
+    public bool V3LayoutInitialized { get; init; } = true;
 
-    public AssetDisplayMode CloudAssetDisplayMode { get; init; } = AssetDisplayMode.Grid;
+    public double? BrowserFolderWidth { get; init; }
+
+    public int BrowserTileSize { get; init; } = 190;
+
+    public AssetDisplayMode LocalAssetDisplayMode { get; init; } = AssetDisplayMode.List;
+
+    public AssetDisplayMode CloudAssetDisplayMode { get; init; } = AssetDisplayMode.List;
 
     public bool LocalFolderSidebarExpanded { get; init; } = true;
 
@@ -209,6 +215,8 @@ public sealed record ClientSettings
     public bool PlaybackShuffleEnabled { get; init; }
 
     public PlaybackShortcutSettings PlaybackShortcuts { get; init; } = new();
+
+    public ApplicationShortcutSettings? Shortcuts { get; init; }
 
     public string ServerAddress { get; init; } = "http://127.0.0.1:5019/";
 

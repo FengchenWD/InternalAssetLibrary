@@ -20,6 +20,11 @@ public sealed partial class App : Application
     public override void Initialize()
     {
         WindowsImeCompatibility.Initialize();
+        OperationFeedback.Initialize();
+        WindowSystemMenu.Initialize();
+        WindowLifecycleDiagnostics.Initialize();
+        GlobalHotkeyReleaseGuard.Initialize();
+        TrayMenuAppearance.Initialize();
         AvaloniaXamlLoader.Load(this);
     }
 

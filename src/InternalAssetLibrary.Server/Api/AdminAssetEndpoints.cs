@@ -562,13 +562,15 @@ internal static class AdminAssetEndpoints
     private static async Task<IResult> ListTagsAsync(HttpContext context, IAppDataStore store)
     {
         var identity = AccessControl.RequirePermission(context, PermissionNames.BrowseAssets);
-        var tags = await store.ReadAsync(state =>
+        var tags = await store.ProjectAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             ApiCommon.RequirePermission(current, PermissionNames.BrowseAssets);
+            var counts = state.Assets.SelectMany(asset => asset.Tags).CountBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
             return state.Tags
                 .OrderBy(tag => tag.Name, StringComparer.OrdinalIgnoreCase)
-                .Select(tag => ToTag(tag, state.Assets.Count(asset => asset.Tags.Contains(tag.Name))))
+                .Select(tag => ToTag(tag, counts.GetValueOrDefault(tag.Name)))
                 .ToList();
         }, context.RequestAborted);
         return Results.Ok(tags);
@@ -748,24 +750,40 @@ internal static class AdminAssetEndpoints
         var rootOnly = context.Request.Query["rootOnly"].ToString()
             .Equals("true", StringComparison.OrdinalIgnoreCase);
 
-        var result = await store.ReadAsync(state =>
+        var terms = search.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var tags = context.Request.Query["anyTag"].Where(t => !string.IsNullOrWhiteSpace(t))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (terms.Length > 64 || tags.Count > 100)
+            throw new ApiException(400, "filter_limit", "请减少关键词或标签数量。");
+        var issuesOnly = context.Request.Query["issuesOnly"].ToString().Equals("true", StringComparison.OrdinalIgnoreCase);
+        var token = context.RequestAborted;
+        var result = await store.ProjectAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             ApiCommon.RequirePermission(current, PermissionNames.BrowseAssets);
+            if (issuesOnly) _ = ApiCommon.CurrentAdmin(state, identity);
             if (personalRecycleBin)
             {
                 ApiCommon.RequirePermission(current, PermissionNames.DeleteOwnAssets);
             }
 
             IEnumerable<AssetRecord> query = state.Assets.Where(asset =>
-                trash
+            {
+                token.ThrowIfCancellationRequested();
+                return trash
                     ? asset.State == AssetState.Recycled &&
                       (personalRecycleBin
-                          ? asset.UploadedByUserId == current.Id
-                          : current.IsAdmin || asset.UploadedByUserId == current.Id)
-                    : asset.State == AssetState.Active);
+                          ? ApiCommon.RecycleOwner(state, asset) == current.Id
+                          : current.IsAdmin || ApiCommon.RecycleOwner(state, asset) == current.Id)
+                    : asset.State == AssetState.Active;
+            });
             query = query.Where(asset => ApiCommon.CanAccessCategory(current, asset.Category));
 
+            if (issuesOnly)
+                query = query.Where(asset => asset.OriginalMissing || !asset.HasOriginal ||
+                    asset.Derivatives.Thumbnail.State == DerivativeState.Failed ||
+                    asset.Derivatives.Proxy.State == DerivativeState.Failed);
             if (folderId is { } selectedFolderId)
             {
                 var folderIds = includeDescendants
@@ -778,23 +796,28 @@ internal static class AdminAssetEndpoints
                 query = query.Where(asset => asset.FolderId is null);
             }
 
-            if (search.Length > 0)
-            {
-                query = query.Where(asset =>
-                    asset.Name.Contains(search, StringComparison.OrdinalIgnoreCase) ||
-                    asset.OriginalFileName.Contains(search, StringComparison.OrdinalIgnoreCase) ||
-                    (asset.Notes?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false) ||
-                    asset.Tags.Any(item => item.Contains(search, StringComparison.OrdinalIgnoreCase)));
-            }
+            if (terms.Length > 0)
+                query = query.Where(asset => terms.All(term =>
+                    asset.Name.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    asset.OriginalFileName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    asset.Extension.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    asset.Notes?.Contains(term, StringComparison.OrdinalIgnoreCase) == true ||
+                    asset.Tags.Any(item => item.Contains(term, StringComparison.OrdinalIgnoreCase))));
+            if (tags.Count > 0)
+                query = query.Where(asset => asset.Tags.Any(tags.Contains));
 
             if (category.Length > 0)
             {
-                query = query.Where(asset => asset.Category.Equals(category, StringComparison.OrdinalIgnoreCase));
+                // UI audio grouping is read-only compatibility, not a stored-category migration.
+                query = category.Equals("audio", StringComparison.OrdinalIgnoreCase)
+                    ? query.Where(asset => asset.Category.Equals(AssetCategories.Bgm, StringComparison.OrdinalIgnoreCase) ||
+                                           asset.Category.Equals(AssetCategories.SoundEffect, StringComparison.OrdinalIgnoreCase))
+                    : query.Where(asset => asset.Category.Equals(category, StringComparison.OrdinalIgnoreCase));
             }
 
             if (tag.Length > 0)
             {
-                query = query.Where(asset => asset.Tags.Contains(tag));
+                query = query.Where(asset => asset.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase));
             }
 
             if (hasUploader)
@@ -816,23 +839,48 @@ internal static class AdminAssetEndpoints
                 query = query.Where(asset => asset.UploadedAt <= to.Value);
             }
 
-            query = (sort, descending) switch
+            int Compare(AssetRecord left, AssetRecord right)
             {
-                ("name", false) => query.OrderBy(asset => asset.Name),
-                ("name", true) => query.OrderByDescending(asset => asset.Name),
-                ("size", false) => query.OrderBy(asset => asset.SizeBytes),
-                ("size", true) => query.OrderByDescending(asset => asset.SizeBytes),
-                (_, false) => query.OrderBy(asset => asset.UploadedAt),
-                _ => query.OrderByDescending(asset => asset.UploadedAt)
-            };
+                var order = sort switch
+                {
+                    "name" => StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name),
+                    "size" => left.SizeBytes.CompareTo(right.SizeBytes),
+                    _ => left.UploadedAt.CompareTo(right.UploadedAt)
+                };
+                if (order == 0) return left.Id.CompareTo(right.Id);
+                return descending ? -order : order;
+            }
 
-            var all = query.ToList();
-            var items = all.Skip((page - 1) * pageSize).Take(pageSize).Select(asset =>
+            var end = page * pageSize;
+            var offset = end - pageSize;
+            var total = 0;
+            AssetRecord[] rows;
+            if (end <= 1000)
             {
-                var uploader = state.Users.FirstOrDefault(user => user.Id == asset.UploadedByUserId);
-                return ApiCommon.ToAsset(asset, uploader);
-            }).ToList();
-            return new PageResult<object>(items, page, pageSize, all.Count);
+                // Keep the worst retained row at the root. Count all matches, retain only the page prefix.
+                var best = new PriorityQueue<AssetRecord, AssetRecord>(
+                    Comparer<AssetRecord>.Create((left, right) => Compare(right, left)));
+                foreach (var asset in query)
+                {
+                    total++;
+                    if (best.Count < end) best.Enqueue(asset, asset);
+                    else best.EnqueueDequeue(asset, asset);
+                }
+                rows = new AssetRecord[Math.Max(0, best.Count - offset)];
+                for (var i = rows.Length - 1; i >= 0; i--) rows[i] = best.Dequeue();
+            }
+            else
+            {
+                // Deep pages use LINQ partial sorting instead of a growing heap.
+                var matches = query.ToArray();
+                total = matches.Length;
+                rows = matches.Order(Comparer<AssetRecord>.Create(Compare)).Skip(offset).Take(pageSize).ToArray();
+            }
+            token.ThrowIfCancellationRequested();
+            var ids = rows.Select(asset => asset.UploadedByUserId).ToHashSet();
+            var uploaders = state.Users.Where(user => ids.Contains(user.Id)).ToDictionary(user => user.Id);
+            var items = rows.Select(asset => ApiCommon.ToAsset(asset, uploaders.GetValueOrDefault(asset.UploadedByUserId))).ToArray();
+            return new { items, page, pageSize, total, filterVersion = 2 };
         }, context.RequestAborted);
         return Results.Ok(result);
     }
@@ -840,7 +888,7 @@ internal static class AdminAssetEndpoints
     private static async Task<IResult> GetAssetAsync(Guid assetId, HttpContext context, IAppDataStore store)
     {
         var identity = AccessControl.RequirePermission(context, PermissionNames.BrowseAssets);
-        var result = await store.ReadAsync(state =>
+        var result = await store.ProjectAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             ApiCommon.RequirePermission(current, PermissionNames.BrowseAssets);
@@ -850,7 +898,7 @@ internal static class AdminAssetEndpoints
             {
                 throw new ApiException(StatusCodes.Status404NotFound, "asset_not_found", "素材不存在。");
             }
-            if (asset.State == AssetState.Recycled && !current.IsAdmin && asset.UploadedByUserId != current.Id)
+            if (asset.State == AssetState.Recycled && !current.IsAdmin && ApiCommon.RecycleOwner(state, asset) != current.Id)
             {
                 throw new ApiException(StatusCodes.Status404NotFound, "asset_not_found", "素材不存在。");
             }
@@ -901,7 +949,7 @@ internal static class AdminAssetEndpoints
             ApiCommon.RequirePermission(current, PermissionNames.UploadAssets);
             ApiCommon.RequireCategory(current, category);
             _ = AssetFolderEndpoints.RequireExistingFolder(state, request.FolderId);
-            var duplicate = state.Assets.FirstOrDefault(item => item.ContentHash == contentHash);
+            var duplicate = state.Assets.FirstOrDefault(item => !item.OriginalMissing && item.ContentHash == contentHash);
             if (duplicate is not null)
             {
                 throw new ApiException(
@@ -1084,9 +1132,9 @@ internal static class AdminAssetEndpoints
         ILibraryChangeNotifier changes)
     {
         var identity = AccessControl.RequireUser(context);
-        var retentionDays = Math.Clamp(configuration.GetValue("Library:RecycleRetentionDays", 15), 1, 365);
         var result = await store.UpdateAsync(state =>
         {
+            var retentionDays = ApiCommon.RecycleDays(state, configuration.GetValue("Library:RecycleRetentionDays", 15));
             var current = ApiCommon.CurrentUser(state, identity);
             var asset = OwnedAsset(state, current, assetId);
             ApiCommon.RequireCategory(current, asset.Category);
@@ -1098,6 +1146,7 @@ internal static class AdminAssetEndpoints
             EnsureActive(asset);
             asset.State = AssetState.Recycled;
             asset.RecycledAt = DateTimeOffset.UtcNow;
+            asset.RecycledByUserId = current.Id;
             asset.PurgeAfter = asset.RecycledAt.Value.AddDays(retentionDays);
             asset.UpdatedAt = asset.RecycledAt.Value;
             ApiCommon.Audit(state, current.Id, "asset.recycled", "asset", asset.Id.ToString());
@@ -1151,6 +1200,7 @@ internal static class AdminAssetEndpoints
 
             asset.State = AssetState.Active;
             asset.RecycledAt = null;
+            asset.RecycledByUserId = null;
             asset.PurgeAfter = null;
             asset.UpdatedAt = DateTimeOffset.UtcNow;
             ApiCommon.Audit(state, current.Id, "asset.restored", "asset", asset.Id.ToString());
@@ -1267,7 +1317,7 @@ internal static class AdminAssetEndpoints
             ApiCommon.RequirePermission(current, PermissionNames.DeleteOwnAssets);
             var assets = state.Assets
                 .Where(asset =>
-                    asset.UploadedByUserId == current.Id &&
+                    ApiCommon.RecycleOwner(state, asset) == current.Id &&
                     asset.State == AssetState.Recycled &&
                     ApiCommon.CanAccessCategory(current, asset.Category))
                 .ToArray();
@@ -1351,14 +1401,14 @@ internal static class AdminAssetEndpoints
     {
         var identity = AccessControl.RequirePermission(context, PermissionNames.BrowseAssets);
         var quota = configuration.GetValue("Library:OriginalQuotaBytes", 107_374_182_400L);
-        var status = await store.ReadAsync(state =>
+        var status = await store.ProjectAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             ApiCommon.RequirePermission(current, PermissionNames.BrowseAssets);
             var visibleAssets = state.Assets.Where(asset => ApiCommon.CanAccessCategory(current, asset.Category)).ToList();
             var originalBytes = visibleAssets.Sum(asset =>
-                (asset.HasOriginal ? asset.SizeBytes : 0) +
-                asset.PreviousVersions.Where(version => version.HasOriginal).Sum(version => version.SizeBytes));
+                (asset.HasOriginal && !asset.OriginalMissing ? asset.SizeBytes : 0) +
+                asset.PreviousVersions.Where(version => version.HasOriginal && !version.OriginalMissing).Sum(version => version.SizeBytes));
             return new
             {
                 originalBytes,
@@ -1368,7 +1418,7 @@ internal static class AdminAssetEndpoints
                 activeAssets = visibleAssets.Count(asset => asset.State == AssetState.Active),
                 recycledAssets = current.IsAdmin
                     ? visibleAssets.Count(asset => asset.State == AssetState.Recycled)
-                    : visibleAssets.Count(asset => asset.State == AssetState.Recycled && asset.UploadedByUserId == current.Id)
+                    : visibleAssets.Count(asset => asset.State == AssetState.Recycled && ApiCommon.RecycleOwner(state, asset) == current.Id)
             };
         }, context.RequestAborted);
         return Results.Ok(status);
@@ -1387,7 +1437,7 @@ internal static class AdminAssetEndpoints
     }
 
     private static AssetRecord PersonalAsset(AppState state, UserRecord current, Guid assetId) =>
-        state.Assets.FirstOrDefault(item => item.Id == assetId && item.UploadedByUserId == current.Id)
+        state.Assets.FirstOrDefault(item => item.Id == assetId && item.State == AssetState.Recycled && ApiCommon.RecycleOwner(state, item) == current.Id)
         ?? throw new ApiException(StatusCodes.Status404NotFound, "asset_not_found", "素材不存在。");
 
     private static HashSet<string> RegisterCatalogTags(AppState state, IEnumerable<string> requestedTags, Guid actorUserId)
@@ -1487,8 +1537,8 @@ internal static class AdminAssetEndpoints
     }
 
     internal static long OriginalBytes(AppState state) => state.Assets.Sum(asset =>
-        (asset.HasOriginal ? asset.SizeBytes : 0) +
-        asset.PreviousVersions.Where(version => version.HasOriginal).Sum(version => version.SizeBytes));
+        (asset.HasOriginal && !asset.OriginalMissing ? asset.SizeBytes : 0) +
+        asset.PreviousVersions.Where(version => version.HasOriginal && !version.OriginalMissing).Sum(version => version.SizeBytes));
 
     private static int QueryInt(HttpContext context, string key, int fallback, int minimum, int maximum) =>
         int.TryParse(context.Request.Query[key], out var value) ? Math.Clamp(value, minimum, maximum) : fallback;

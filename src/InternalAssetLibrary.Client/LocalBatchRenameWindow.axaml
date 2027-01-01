@@ -21,7 +21,7 @@
         <TextBlock x:Name="SelectionSummaryText"
                    Classes="muted"
                    TextWrapping="Wrap" />
-        <TextBlock Text="按当前列表顺序，从 01 开始自动编号；超过 99 项时会自动扩展序号位数。"
+        <TextBlock Text="按列表顺序从 01 编号"
                    Classes="muted"
                    TextWrapping="Wrap" />
       </StackPanel>

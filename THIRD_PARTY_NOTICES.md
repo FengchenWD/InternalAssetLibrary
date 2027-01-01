@@ -58,7 +58,7 @@ Windows 安装包由 Inno Setup `6.7.3` 生成。Inno Setup Copyright (C) 1997-2
 - macOS 版发布时改用并随附相应 macOS 原生包中的声明。不要把未进入目标发布输出的平台包写成已分发组件。
 - MIT 包应随附完整 MIT 许可证文本及上表版权信息；OFL 字体应随附完整 OFL-1.1 正文。此文件是审计索引，不能替代缺失的许可证全文。
 - Windows self-contained 发布必须随附实际锁定的 Microsoft.NETCore.App Runtime 许可证与 `THIRD-PARTY-NOTICES`；发布前按输出版本复核，不以 SDK 目录中的另一版本替代。
-- `Microsoft.Data.Sqlite` 10.0.10、`SQLitePCLRaw` 2.1.11 和腾讯云 COS SDK 5.4.51 已进入当前还原闭包；
+- `Microsoft.Data.Sqlite` 10.0.10、`SQLitePCLRaw`（版本见下文）和腾讯云 COS SDK 5.4.51 已进入当前还原闭包；
   更新器自身不引入额外运行时依赖。`Microsoft.Data.Sqlite` 的 MIT 正文与 `SQLitePCLRaw` 的
   Apache-2.0 正文已归档到 `Licenses/third-party/`。COS SDK 的许可限制见下节。
 
@@ -67,8 +67,7 @@ Windows 安装包由 Inno Setup `6.7.3` 生成。Inno Setup Copyright (C) 1997-2
 `Microsoft.Data.Sqlite` 10.0.10 的 NuGet 元数据声明 `MIT`，Copyright (c) Microsoft
 Corporation，完整正文随发布物保存为 `Licenses/third-party/Microsoft.Data.Sqlite-MIT.txt`。
 
-`SQLitePCLRaw` 2.1.11 的当前还原闭包（`bundle_e_sqlite3`、`core`、`lib.e_sqlite3` 和
-`provider.e_sqlite3`）的 NuGet 元数据均声明 `Apache-2.0`，Copyright 2014-2024
+服务端 `SQLitePCLRaw.lib.e_sqlite3` 2.1.13 与 `bundle_e_sqlite3`、`core`、`provider.e_sqlite3` 2.1.11的 NuGet 元数据均声明 `Apache-2.0`，Copyright 2014-2024
 SourceGear, LLC，完整正文随发布物保存为
 `Licenses/third-party/SQLitePCLRaw-Apache-2.0.txt`。
 
@@ -84,3 +83,7 @@ SourceGear, LLC，完整正文随发布物保存为
 ## 测试素材
 
 `测试/` 内的音频、视频和 CSV 仅作为本机兼容性测试输入。当前项目没有记录这些第三方素材的授权证明；它们不适用本项目的 GPL-3.0-only 或 CC-BY-NC-SA-4.0，也不得进入安装包、源码发布包或其他对外分发物。
+
+## Windows 构建工具
+
+Avalonia.Win32 11.3.7 包含输入面板生命周期修复，见 [修复说明](tools/AvaloniaInputPaneBackport/README.md) 和 [上游许可](tools/AvaloniaInputPaneBackport/upstream/LICENSE.md)。构建工具使用 Jb Evain 的 Mono.Cecil 0.11.6（MIT），仅在构建时使用。

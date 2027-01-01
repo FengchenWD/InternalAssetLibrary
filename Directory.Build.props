@@ -9,6 +9,7 @@
     <Copyright>Copyright (c) 风尘WD(FengchenWD)</Copyright>
     <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <DefineConstants Condition="'$(TestDistribution)' == 'true'">$(DefineConstants);ISOLATED_TEST_DISTRIBUTION</DefineConstants>
     <NuGetLockFilePath Condition="'$(UsePublishLockFile)' == 'true'">$(MSBuildProjectDirectory)\packages.publish-win-x64.lock.json</NuGetLockFilePath>
   </PropertyGroup>
 </Project>

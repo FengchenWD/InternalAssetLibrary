@@ -24,7 +24,9 @@ public sealed partial class MainWindow
 
     private async Task RefreshCloudLibraryAsync(CancellationToken cancellationToken = default)
     {
+        var session = _api;
         await RefreshCloudFoldersAsync(cancellationToken);
+        if (_shutdownStarted || session != _api) return;
         cancellationToken.ThrowIfCancellationRequested();
         await RefreshCloudAssetsAsync();
     }
@@ -39,16 +41,16 @@ public sealed partial class MainWindow
 
         var expectedUserId = _currentUser.Id;
         var previousFolders = _cloudFolders;
-        var previousSelection = _selectedCloudFolderId;
-        var folders = await _api.ListAssetFoldersAsync(cancellationToken);
-        if (cancellationToken.IsCancellationRequested || _currentUser?.Id != expectedUserId)
+        var session = _api;
+        var folders = await session.ListAssetFoldersAsync(cancellationToken);
+        if (cancellationToken.IsCancellationRequested || session != _api || _currentUser?.Id != expectedUserId || _shutdownStarted)
         {
             return;
         }
 
         _cloudFolders = folders;
         _selectedCloudFolderId = NearestExistingCloudFolder(
-            previousSelection,
+            _selectedCloudFolderId,
             previousFolders,
             folders);
         RebuildCloudFolderTree();
@@ -87,6 +89,11 @@ public sealed partial class MainWindow
     {
         _cloudFolders = [];
         _selectedCloudFolderId = null;
+        _allCloudAssets = true;
+        _activeCloudTags = [];
+        _cloudFrom = _cloudTo = null;
+        _searchChildren = true;
+        _cloudCategoryFilterIndex = 0;
         CloudFolderNodes.Clear();
         CompactCloudFolderNodes.Clear();
         CurrentCloudFolderNodes.Clear();
@@ -95,11 +102,14 @@ public sealed partial class MainWindow
 
     private void RebuildCloudFolderTree()
     {
+        var expandedIds = CompactCloudFolderNodes.Where(node => node.IsExpanded).Select(node => node.Id).ToHashSet();
         var currentUserId = _currentUser?.Id;
         var isAdmin = _currentUser?.IsAdmin == true;
+        var foldersById = _cloudFolders.ToDictionary(folder => folder.Id);
         var nodesById = _cloudFolders.ToDictionary(
             folder => folder.Id,
-            folder => new CloudFolderNodeViewModel(folder, currentUserId, isAdmin));
+            folder => new CloudFolderNodeViewModel(folder, currentUserId, isAdmin,
+                BuildCloudFolderRelativePath(folder.Id, foldersById)) { IsExpanded = expandedIds.Contains(folder.Id) });
 
         _suppressCloudFolderSelectionChanged = true;
         try
@@ -155,6 +165,7 @@ public sealed partial class MainWindow
 
         UpdateCloudFolderSelectionState();
         UpdateCloudDirectoryHeader();
+        NotifySearchFoldersChanged(true);
     }
 
     private void AddCompactCloudFolderNodes(
@@ -175,29 +186,29 @@ public sealed partial class MainWindow
 
     private void UpdateCloudFolderSelectionState()
     {
+        CreateCloudFolderButton.IsEnabled = CanCreateCloudFolder();
         foreach (var node in CompactCloudFolderNodes)
         {
             node.IsCompactSelected = node.Id == _selectedCloudFolderId;
         }
 
-        var allFoldersButton = this.GetVisualDescendants()
-            .OfType<Button>()
-            .FirstOrDefault(button => button.Name == "AllCloudFoldersButton");
-        allFoldersButton?.Classes.Set("selected", !_selectedCloudFolderId.HasValue);
+        AllCloudFoldersButton.Classes.Set("selected", _allCloudAssets);
+        CloudRootButton.Classes.Set("selected", !_allCloudAssets && !_selectedCloudFolderId.HasValue);
     }
 
-    private TreeView? FindCloudFolderTree() => this.GetVisualDescendants()
-        .OfType<TreeView>()
-        .FirstOrDefault(tree => tree.Name == "CloudFolderTree");
+    private TreeView? FindCloudFolderTree() => CloudFolderTree;
 
-    private void SelectCloudFolder(Guid? folderId, bool refreshAssets)
+    private void SelectCloudFolder(Guid? folderId, bool refreshAssets, bool all = false)
     {
         if (folderId is not null && _cloudFolders.All(folder => folder.Id != folderId.Value))
         {
             folderId = null;
         }
 
-        var changed = _selectedCloudFolderId != folderId;
+        var changed = _selectedCloudFolderId != folderId || _allCloudAssets != all || _cloudCategoryFilterIndex == 5;
+        _allCloudAssets = all;
+        var leavingLuts = _cloudCategoryFilterIndex == 5;
+        if (leavingLuts) _cloudCategoryFilterIndex = 0;
         _selectedCloudFolderId = folderId;
         UpdateCloudFolderSelectionState();
         RebuildCurrentCloudFolderNodes();
@@ -218,13 +229,18 @@ public sealed partial class MainWindow
             _suppressCloudFolderSelectionChanged = false;
         }
 
+        if (leavingLuts) UpdateCloudCategoryQuickFilters();
+        ArrangeCloudToolbar();
         if (refreshAssets && changed)
         {
-            ObserveNavigationTask(RefreshCloudAssetsAsync(), "select-cloud-folder");
+            ObserveNavigationTask(RefreshCloudAssetsAsync(navigation: true), "select-cloud-folder");
         }
     }
 
     private void AllCloudFolders_OnClick(object? sender, RoutedEventArgs eventArgs) =>
+        SelectCloudFolder(null, refreshAssets: true, all: true);
+
+    private void CloudRoot_OnClick(object? sender, RoutedEventArgs args) =>
         SelectCloudFolder(null, refreshAssets: true);
 
     private void CloudFolderTree_OnSelectionChanged(object? sender, SelectionChangedEventArgs eventArgs)
@@ -234,9 +250,8 @@ public sealed partial class MainWindow
             return;
         }
 
-        SelectCloudFolder(
-            (tree.SelectedItem as CloudFolderNodeViewModel)?.Id,
-            refreshAssets: true);
+        if (tree.SelectedItem is CloudFolderNodeViewModel selected)
+            SelectCloudFolder(selected.Id, refreshAssets: true);
     }
 
     private void CompactCloudFolder_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -263,24 +278,18 @@ public sealed partial class MainWindow
         SelectCloudFolder(parentId, refreshAssets: true);
     }
 
-    private void CloudRecursiveSearch_OnChanged(object? sender, RoutedEventArgs eventArgs)
-    {
-        if (!_isLoading && _currentUser is not null)
-        {
-            ObserveNavigationTask(RefreshCloudAssetsAsync(), "cloud-recursive-search");
-        }
-    }
-
     private void RebuildCurrentCloudFolderNodes()
     {
         CurrentCloudFolderNodes.Clear();
         var currentUserId = _currentUser?.Id;
         var isAdmin = _currentUser?.IsAdmin == true;
+        var foldersById = _cloudFolders.ToDictionary(folder => folder.Id);
         foreach (var folder in _cloudFolders
                      .Where(folder => folder.ParentId == _selectedCloudFolderId)
                      .OrderBy(folder => folder.Name, StringComparer.OrdinalIgnoreCase))
         {
-            CurrentCloudFolderNodes.Add(new CloudFolderNodeViewModel(folder, currentUserId, isAdmin));
+            CurrentCloudFolderNodes.Add(new CloudFolderNodeViewModel(folder, currentUserId, isAdmin,
+                BuildCloudFolderRelativePath(folder.Id, foldersById)));
         }
 
         UpdateCloudDirectoryHeader();
@@ -293,29 +302,42 @@ public sealed partial class MainWindow
             return;
         }
 
-        CloudFolderBackButton.IsEnabled = _selectedCloudFolderId.HasValue;
-        CloudFolderBreadcrumbText.Text = BuildCloudFolderBreadcrumb(_selectedCloudFolderId);
-        CloudCurrentFoldersEmptyText.IsVisible = CurrentCloudFolderNodes.Count == 0;
+        var lut = _cloudCategoryFilterIndex == 5;
+        var nested = !lut && _selectedCloudFolderId.HasValue;
+        CloudFolderBackButton.IsVisible = CloudPathMenu.IsVisible = nested;
+        CloudFolderBreadcrumbText.IsVisible = !nested;
+        UiLocalization.SetText(CloudFolderBreadcrumbText, lut ? "团队 LUT" : _allCloudAssets ? "全部素材" : "根目录");
+        if (!nested) return;
+        var path = BuildCloudFolderBreadcrumb(_selectedCloudFolderId);
+        var leaf = _cloudFolders.FirstOrDefault(f => f.Id == _selectedCloudFolderId)?.Name;
+        CloudPathTitle.Text = SharedPage.Bounds.Width < 740 || path.Length > 36 ? leaf ?? path : path;
+        ToolTip.SetTip(CloudPathMenu, path);
     }
 
     private string BuildCloudFolderBreadcrumb(Guid? folderId)
     {
         if (folderId is null)
         {
-            return UiLocalization.Text("全部文件夹");
+            return UiLocalization.Text("根目录");
         }
 
-        var byId = _cloudFolders.ToDictionary(folder => folder.Id);
+        return UiLocalization.Text("根目录") + " / " +
+            BuildCloudFolderRelativePath(folderId.Value, _cloudFolders.ToDictionary(folder => folder.Id), " / ");
+    }
+
+    private static string BuildCloudFolderRelativePath(
+        Guid folderId, IReadOnlyDictionary<Guid, ApiAssetFolder> byId, string separator = "/")
+    {
         var names = new Stack<string>();
         var visited = new HashSet<Guid>();
-        var current = folderId;
+        Guid? current = folderId;
         while (current is { } currentId && visited.Add(currentId) && byId.TryGetValue(currentId, out var folder))
         {
             names.Push(folder.Name);
             current = folder.ParentId;
         }
 
-        return UiLocalization.Text("全部文件夹") + " / " + string.Join(" / ", names);
+        return string.Join(separator, names);
     }
 
     private void CloudFolderNode_OnDragOver(object? sender, DragEventArgs eventArgs)
@@ -349,6 +371,7 @@ public sealed partial class MainWindow
         string targetName,
         DragEventArgs eventArgs)
     {
+        if(!HasActiveCloudAssetDrag()){CloudDropOver(control,eventArgs,targetFolderId);return;}
         var assets = _activeCloudDragAssets;
         var canMove = HasActiveCloudAssetDrag() &&
                       assets is { Length: > 0 } &&
@@ -408,6 +431,7 @@ public sealed partial class MainWindow
         string targetName,
         DragEventArgs eventArgs)
     {
+        if(!HasActiveCloudAssetDrag()){ReceiveCloudDrop(control,eventArgs,targetFolderId);return;}
         control.Classes.Set("dragActive", false);
         var assets = _activeCloudDragAssets?.ToArray() ?? [];
         var canMove = assets.Length > 0 &&
@@ -472,8 +496,23 @@ public sealed partial class MainWindow
         });
     }
 
+    private async Task<ApiAssetFolder> CreateCloudFolderFromPickerAsync(Guid? parentId, string name)
+    {
+        if (_api is null || !CanCreateCloudFolder())
+            throw new InvalidOperationException("权限不足：当前账号不能创建文件夹。");
+        var api = _api;
+        var userId = _currentUser!.Id;
+        var created = await api.CreateAssetFolderAsync(new ApiCreateAssetFolderRequest(name, parentId));
+        if (_currentUser?.Id != userId || !ReferenceEquals(_api, api))
+            throw new InvalidOperationException("账号已切换，请刷新云端目录。");
+        _cloudFolders = _cloudFolders.Where(folder => folder.Id != created.Id).Append(created).ToArray();
+        RebuildCloudFolderTree();
+        return created;
+    }
+
     private async void CreateCloudFolder_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
+        if(!CanCreateCloudFolder()){OperationFeedback.Report(this,"权限不足：创建云端文件夹需要素材上传或编辑权限。");return;}
         var parentId = sender is MenuItem { Tag: CloudFolderNodeViewModel parent }
             ? parent.Id
             : _selectedCloudFolderId;
@@ -485,20 +524,24 @@ public sealed partial class MainWindow
                 .ShowDialog<string?>(this);
             if (name is null || _api is null)
             {
+                if(name is null)OperationFeedback.Report(this,"已取消创建文件夹。",ToastSeverity.Warning);
                 return;
             }
 
+            if(!CanCreateCloudFolder())throw new InvalidOperationException("权限不足：当前账号不能创建文件夹。");
             var created = await _api.CreateAssetFolderAsync(
                 new ApiCreateAssetFolderRequest(name, parentId));
+            _allCloudAssets = false;
             _selectedCloudFolderId = created.Id;
             await RefreshCloudFoldersAsync();
             await RefreshCloudAssetsAsync();
-            UiLocalization.SetText(CloudSummaryText, "文件夹“{0}”已创建。", created.Name);
+            OperationFeedback.Report(this,UiLocalization.Format("文件夹“{0}”已创建。",created.Name),ToastSeverity.Success);
         });
     }
 
     private async void RenameCloudFolder_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
+        if(!CanCreateCloudFolder()){OperationFeedback.Report(this,"权限不足：重命名文件夹需要素材上传或编辑权限。",ToastSeverity.Error);return;}
         if (sender is not MenuItem { Tag: CloudFolderNodeViewModel node })
         {
             return;
@@ -508,7 +551,7 @@ public sealed partial class MainWindow
         {
             var name = await new TextPromptWindow(
                     "重命名云端文件夹",
-                    "所有团队成员都可以重命名云端文件夹。",
+                    "有素材上传或编辑权限的成员可以重命名云端文件夹。",
                     node.Name)
                 .ShowDialog<string?>(this);
             if (name is null || _api is null)
@@ -516,11 +559,12 @@ public sealed partial class MainWindow
                 return;
             }
 
+            if(!CanCreateCloudFolder())throw new InvalidOperationException("权限不足：当前账号不能重命名文件夹。");
             var renamed = await _api.RenameAssetFolderAsync(
                 node.Id,
                 new ApiRenameAssetFolderRequest(name));
             await RefreshCloudFoldersAsync();
-            UiLocalization.SetText(CloudSummaryText, "文件夹已重命名为“{0}”。", renamed.Name);
+            OperationFeedback.Report(this,UiLocalization.Format("文件夹已重命名为“{0}”。",renamed.Name),ToastSeverity.Success);
         });
     }
 
@@ -549,7 +593,7 @@ public sealed partial class MainWindow
                 new ApiMoveAssetFolderRequest(selection.FolderId));
             await RefreshCloudFoldersAsync();
             await RefreshCloudAssetsAsync();
-            UiLocalization.SetText(CloudSummaryText, "文件夹“{0}”已移动。", node.Name);
+            OperationFeedback.Report(this,UiLocalization.Format("文件夹“{0}”已移动。",node.Name),ToastSeverity.Success);
         });
     }
 
@@ -583,7 +627,7 @@ public sealed partial class MainWindow
 
             await RefreshCloudFoldersAsync();
             await RefreshCloudAssetsAsync();
-            UiLocalization.SetText(CloudSummaryText, "文件夹“{0}”已删除，目录内容已提升到父目录。", node.Name);
+            OperationFeedback.Report(this,UiLocalization.Format("文件夹“{0}”已删除，目录内容已提升到父目录。",node.Name),ToastSeverity.Success);
         });
     }
 
@@ -619,7 +663,7 @@ public sealed partial class MainWindow
         target.ContextMenu?.Close();
         var menu = CreateCloudFolderContextMenu(node);
         target.ContextMenu = menu;
-        menu.Open(target);
+        OpenBoundedAssetMenu(menu, target, eventArgs);
         eventArgs.Handled = true;
     }
 
@@ -627,7 +671,9 @@ public sealed partial class MainWindow
     {
         var openItem = CloudFolderMenuItem("打开文件夹", node, OpenCloudFolder_OnClick);
         var createItem = CloudFolderMenuItem("新建子文件夹", node, CreateCloudFolder_OnClick);
+        createItem.IsEnabled = CanCreateCloudFolder();
         var renameItem = CloudFolderMenuItem("重命名", node, RenameCloudFolder_OnClick);
+        renameItem.IsEnabled = CanCreateCloudFolder();
         var moveItem = CloudFolderMenuItem("移动文件夹", node, MoveCloudFolder_OnClick);
         var deleteItem = CloudFolderMenuItem("删除文件夹", node, DeleteCloudFolder_OnClick);
         moveItem.IsEnabled = node.CanMoveOrDelete;
@@ -681,14 +727,15 @@ public sealed partial class MainWindow
         target.ContextMenu?.Close();
         var menu = CreateCloudAssetContextMenu(asset);
         target.ContextMenu = menu;
-        menu.Open(target);
+        OpenBoundedAssetMenu(menu, target, eventArgs);
         eventArgs.Handled = true;
     }
 
     private void SelectCloudAssetForContextMenu(CloudAssetCardViewModel asset)
     {
         ResetPendingDragGesture();
-        CommitHoverDetailSelection();
+        if (!asset.IsSelected) ClearBrowserChecks();
+        CancelPendingHover();
         if (_selectedCloudAsset?.Id != asset.Id)
         {
             SelectCloudAsset(asset);
@@ -701,11 +748,23 @@ public sealed partial class MainWindow
 
     private ContextMenu CreateCloudAssetContextMenu(CloudAssetCardViewModel asset)
     {
+        if (VisibleCloudAssets.Count(item => item.IsSelected) > 1) return CreateCloudBatchContextMenu();
         var ownsAsset = _currentUser?.IsAdmin == true || _currentUser?.Id == asset.Asset.UploadedBy.Id;
         var canEditOwn = ownsAsset && HasCurrentUserPermission("assets.edit-own");
         var canDeleteOwn = ownsAsset && HasCurrentUserPermission("assets.delete-own");
         var downloadItem = CloudAssetMenuItem("下载", asset, DownloadSelectedCloudAsset_OnClick);
         downloadItem.IsEnabled = asset.Asset.HasOriginal && HasCurrentUserPermission("assets.download");
+        var prepare = CloudAssetMenuItem("准备到本地", asset, PrepareCloudFiles_OnClick);
+        prepare.IsEnabled = downloadItem.IsEnabled;
+        if (prepare.IsEnabled && FailedDownload(asset.Asset) is { } failed)
+        {
+            prepare = CloudAssetMenuItem("重试下载", asset, (_, _) =>
+            {
+                if (HasCurrentUserPermission("assets.download") && FailedDownload(asset.Asset) == failed)
+                    failed.Control.Resume();
+            });
+            ToolTip.SetTip(prepare, failed.Control.Error);
+        }
         var editTagsItem = CloudAssetMenuItem("编辑标签", asset, EditLocalTags_OnClick);
         editTagsItem.IsEnabled = HasCurrentUserPermission("assets.tags");
         var moveItem = CloudAssetMenuItem("移动到文件夹", asset, MoveCloudAssetToFolder_OnClick);
@@ -723,10 +782,13 @@ public sealed partial class MainWindow
         {
             ItemsSource = new object[]
             {
-                downloadItem,
+                WorkspaceMenuItem("详情", asset, edit: false, details: true),
+                WorkspaceMenuItem("在编辑器中打开", asset, edit: true),
+                WorkspaceMenuItem("在播放器中打开", asset, edit: false),
+                new Separator(),
+                prepare, downloadItem,
                 editTagsItem,
                 moveItem,
-                categoryItem,
                 new Separator(),
                 editItem,
                 replaceItem,

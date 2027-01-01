@@ -239,10 +239,10 @@ public sealed partial class AssetLibraryApiClient
         CancellationToken cancellationToken = default)
     {
         query ??= new ApiAssetListQuery();
-        return GetAsync<ApiPage<ApiAsset>>(BuildUri(
+        var path = BuildUri(
             "api/assets",
             ("search", Optional(query.Search)),
-            ("category", query.Category is null ? null : CategoryValue(query.Category.Value)),
+            ("category", query.AudioOnly ? "audio" : query.Category is null ? null : CategoryValue(query.Category.Value)),
             ("tag", Optional(query.Tag)),
             ("uploaderId", query.UploaderId?.ToString("D")),
             ("state", query.State == ApiAssetState.Recycled ? "recycled" : null),
@@ -256,7 +256,10 @@ public sealed partial class AssetLibraryApiClient
             ("includeDescendants", query.FolderId is null
                 ? null
                 : query.IncludeDescendantFolders ? "true" : "false"),
-            ("rootOnly", query.RootOnly ? "true" : null)), cancellationToken);
+            ("rootOnly", query.RootOnly ? "true" : null));
+        if (query.AnyTags is { Length: > 0 })
+            path += string.Concat(query.AnyTags.Select(tag => "&anyTag=" + Uri.EscapeDataString(tag)));
+        return GetAsync<ApiPage<ApiAsset>>(path, cancellationToken);
     }
 
     public Task<ApiPage<ApiAsset>> ListMyRecycleBinAsync(
@@ -432,14 +435,16 @@ public sealed partial class AssetLibraryApiClient
         long sizeBytes,
         string sha256,
         Stream source,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default,
+        Guid? expectedVersionId = null) =>
         SendStreamForJsonAsync<ApiAsset>(
             HttpMethod.Put,
             BuildUri(
                 $"api/assets/{assetId:D}/replacement",
                 ("fileName", fileName),
                 ("sizeBytes", Invariant(sizeBytes)),
-                ("sha256", sha256)),
+                ("sha256", sha256),
+                ("expectedVersionId", expectedVersionId?.ToString("D"))),
             source,
             sizeBytes,
             "application/octet-stream",
@@ -615,6 +620,20 @@ public sealed partial class AssetLibraryApiClient
             ("uploaderId", query.UploaderId?.ToString("D"))), cancellationToken);
     }
 
+    public async Task<IReadOnlyList<TeamLutSummary>> ListAllTeamLutsAsync(
+        ApiTeamLutListQuery? query = null,
+        CancellationToken cancellationToken = default)
+    {
+        query ??= new ApiTeamLutListQuery();
+        var items = new List<TeamLutSummary>();
+        for (var number = 1; ; number++)
+        {
+            var page = await ListTeamLutsAsync(query with { Page = number, PageSize = 200 }, cancellationToken);
+            items.AddRange(page.Items);
+            if (page.Items.Count == 0 || items.Count >= page.Total) return items;
+        }
+    }
+
     public Task<TeamLutSummary> GetTeamLutAsync(
         Guid lutId,
         CancellationToken cancellationToken = default) =>
@@ -650,14 +669,16 @@ public sealed partial class AssetLibraryApiClient
         long sizeBytes,
         string sha256,
         Stream source,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default,
+        Guid? expectedVersionId = null) =>
         SendStreamForJsonAsync<TeamLutSummary>(
             HttpMethod.Put,
             BuildUri(
                 $"api/luts/{lutId:D}/replacement",
                 ("fileName", fileName),
                 ("sizeBytes", Invariant(sizeBytes)),
-                ("sha256", sha256)),
+                ("sha256", sha256),
+                ("expectedVersionId", expectedVersionId?.ToString("D"))),
             source,
             sizeBytes,
             "application/x-cube",

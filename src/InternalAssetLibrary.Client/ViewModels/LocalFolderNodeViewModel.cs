@@ -32,6 +32,9 @@ public sealed class LocalFolderNodeViewModel : INotifyPropertyChanged
 
     public string DisplayName { get; }
 
+    public string NavigationPath => RelativePath.Length == 0 ? DisplayName :
+        Path.GetFileName(FullPath[..(FullPath.Length-RelativePath.Length)].TrimEnd('\\','/')) + "/" + RelativePath.Replace('\\','/');
+
     public string AssetCountLabel { get; }
 
     public bool IsOffline { get; }

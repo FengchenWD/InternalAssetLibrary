@@ -14,6 +14,7 @@ internal sealed class ClientCompatibilityMiddleware(
     public async Task InvokeAsync(HttpContext context)
     {
         if (!context.Request.Path.StartsWithSegments("/api") ||
+            context.Request.Path.StartsWithSegments("/api/identity/v1") ||
             context.Request.Path.StartsWithSegments("/api/client/releases"))
         {
             await next(context);

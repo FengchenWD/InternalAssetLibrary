@@ -36,17 +36,6 @@
           "Avalonia.X11": "11.3.7"
         }
       },
-      "Avalonia.Diagnostics": {
-        "type": "Direct",
-        "requested": "[11.3.7, )",
-        "resolved": "11.3.7",
-        "contentHash": "NFzoi/Vw9obiSV3/eX729+npxL8IiI1qK5IUDnUarE5PXLRUlprSvOIYgnVchbBwQ1XRFBtMjo7Njgj1A1AVxg==",
-        "dependencies": {
-          "Avalonia": "11.3.7",
-          "Avalonia.Controls.ColorPicker": "11.3.7",
-          "Avalonia.Themes.Simple": "11.3.7"
-        }
-      },
       "Avalonia.Themes.Fluent": {
         "type": "Direct",
         "requested": "[11.3.7, )",
@@ -106,14 +95,6 @@
           "SkiaSharp": "2.88.9",
           "SkiaSharp.NativeAssets.Linux": "2.88.9",
           "SkiaSharp.NativeAssets.WebAssembly": "2.88.9"
-        }
-      },
-      "Avalonia.Themes.Simple": {
-        "type": "Transitive",
-        "resolved": "11.3.7",
-        "contentHash": "Cim40nKVWmn3OEWTZVWHVM9wBtsS0gon6M2RNnEg6xy79+0GW01BieFcPXjHE4NF8EltHG7JHvfMmxMW+ea2Zw==",
-        "dependencies": {
-          "Avalonia": "11.3.7"
         }
       },
       "Avalonia.Win32": {

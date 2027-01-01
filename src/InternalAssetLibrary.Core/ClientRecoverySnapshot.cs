@@ -5,6 +5,11 @@ namespace InternalAssetLibrary.Core;
 
 public static class ClientRecoverySnapshot
 {
+    private static readonly HashSet<string> ManagedRootFiles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "av_libglesv2.dll", "libHarfBuzzSharp.dll", "libSkiaSharp.dll", "AVALONIA_INPUT_PANE_BACKPORT.json",
+        "THIRD_PARTY_NOTICES.md", "RECOVER_INTERRUPTED_UPDATE.cmd", "Recover-InterruptedUpdate.ps1"
+    };
     private sealed record Entry(string Path, long Size, string Sha256);
 
     // Only program files are backed up; user settings, original media and unknown files are untouched.
@@ -18,8 +23,11 @@ public static class ClientRecoverySnapshot
             throw new InvalidDataException("恢复快照不能位于程序目录内。 Recovery snapshot must be outside the installation.");
         Directory.CreateDirectory(snapshot);
         var candidates = Directory.EnumerateFiles(root).Where(path =>
-            Path.GetFileName(path).StartsWith("InternalAssetLibrary.", StringComparison.OrdinalIgnoreCase) &&
-            Path.GetExtension(path).ToLowerInvariant() is ".exe" or ".dll" or ".json" or ".config" or ".pdb").ToList();
+            (Path.GetFileName(path).StartsWith("InternalAssetLibrary.", StringComparison.OrdinalIgnoreCase) &&
+             Path.GetExtension(path).ToLowerInvariant() is ".exe" or ".dll" or ".json" or ".config" or ".pdb") ||
+            ManagedRootFiles.Contains(Path.GetFileName(path)) ||
+            (Path.GetFileName(path).StartsWith("unins", StringComparison.OrdinalIgnoreCase) &&
+             Path.GetExtension(path).ToLowerInvariant() is ".exe" or ".dat" or ".msg")).ToList();
         foreach (var directory in new[] { "runtime", "licenses" })
         {
             var path = Path.Combine(root, directory);

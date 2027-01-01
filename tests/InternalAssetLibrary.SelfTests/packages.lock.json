@@ -55,8 +55,8 @@
       },
       "SQLitePCLRaw.lib.e_sqlite3": {
         "type": "Transitive",
-        "resolved": "2.1.11",
-        "contentHash": "Ev2ytaXiOlWZ4b3R67GZBsemTINslLD1DCJr2xiacpn4tbapu0Q4dHEzSvZSMnVWeE5nlObU3VZN2p81q3XOYQ=="
+        "resolved": "2.1.13",
+        "contentHash": "D2UAuiGxFYBqeRXjjjGgvJ5UQifzn6wefmSqeKU7XcNGKLbJRP6X7kcPZ6opOBJGdCIlgbSxTvDpBbLvsN594A=="
       },
       "SQLitePCLRaw.provider.e_sqlite3": {
         "type": "Transitive",
@@ -94,6 +94,7 @@
           "InternalAssetLibrary.Contracts": "[1.0.0, )",
           "InternalAssetLibrary.Core": "[1.0.0, )",
           "Microsoft.Data.Sqlite": "[10.0.10, )",
+          "SQLitePCLRaw.lib.e_sqlite3": "[2.1.13, )",
           "Tencent.QCloud.Cos.Sdk": "[5.4.51, )"
         }
       },

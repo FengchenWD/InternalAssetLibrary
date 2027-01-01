@@ -8,6 +8,9 @@ namespace InternalAssetLibrary.Server.Api;
 
 internal static partial class ApiCommon
 {
+    internal static int RecycleDays(AppState state, int fallback) =>
+        Math.Clamp(state.ServerSettings is { Initialized: true } settings ? settings.RecycleRetentionDays : fallback, 1, 3650);
+
     public static UserRecord CurrentUser(AppState state, RequestIdentity identity)
     {
         var user = state.Users.FirstOrDefault(item => item.Id == identity.UserId && item.IsEnabled);
@@ -211,6 +214,19 @@ internal static partial class ApiCommon
         return tag;
     }
 
+    // Old records have no actor field. Only the audit from this recycle cycle
+    // can establish ownership; absence of evidence never assigns it to the uploader.
+    public static Guid? RecycleOwner(AppState state, AssetRecord asset)
+    {
+        if (asset.State != AssetState.Recycled) return null;
+        if (asset.RecycledByUserId is { } actor) return actor;
+        if (asset.RecycledAt is not { } recycledAt) return null;
+        return state.AuditLog.LastOrDefault(entry =>
+            entry.Action == "asset.recycled" && entry.TargetType == "asset" &&
+            Guid.TryParse(entry.TargetId, out var id) && id == asset.Id &&
+            entry.OccurredAt >= recycledAt)?.ActorUserId;
+    }
+
     public static void Audit(
         AppState state,
         Guid? actorUserId,
@@ -299,10 +315,11 @@ internal static partial class ApiCommon
         asset.DurationSeconds,
         asset.ContentHash,
         asset.ObjectKey,
-        asset.HasOriginal,
+        hasOriginal = asset.HasOriginal && !asset.OriginalMissing,
+        originalAvailability = asset.OriginalMissing ? "missing" : asset.HasOriginal ? "stored" : "pending",
         asset.Notes,
         asset.FolderId,
-        tags = asset.Tags.Order(StringComparer.OrdinalIgnoreCase),
+        tags = asset.Tags.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
         uploadedBy = new
         {
             id = asset.UploadedByUserId,

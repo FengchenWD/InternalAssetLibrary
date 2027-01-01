@@ -1,0 +1,13 @@
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Class="InternalAssetLibrary.Client.ShortcutSettingsWindow" Title="快捷键设置" Width="980" Height="720" MinWidth="760" MinHeight="520" WindowStartupLocation="CenterOwner">
+  <Grid Margin="18" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="12">
+    <StackPanel ToolTip.Tip="只有“打开素材库 / 搜索素材”为全局键。Alt+Space、Alt+F4、Win组合与输入法操作保留给系统。"><TextBlock Text="快捷键" FontSize="22" FontWeight="Bold"/><TextBlock x:Name="RegistrationText" TextWrapping="Wrap" Classes="muted"/></StackPanel>
+    <TextBox x:Name="FilterBox" Grid.Row="1" Watermark="搜索功能、分组、生效范围或组合键" TextChanged="Filter_OnChanged"/>
+    <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled"><StackPanel x:Name="RowsPanel" Spacing="6"/></ScrollViewer>
+    <Grid Grid.Row="3" RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
+      <TextBlock x:Name="StatusText" Grid.ColumnSpan="4" TextWrapping="Wrap" Foreground="{DynamicResource WarningBrush}" Margin="0,0,0,8"/>
+      <Button Grid.Row="1" Content="恢复全部默认值" Click="RestoreAll_OnClick"/>
+      <Button Grid.Row="1" Grid.Column="2" Content="取消" Click="Cancel_OnClick"/>
+      <Button Grid.Row="1" Grid.Column="3" Content="保存" Classes="accent" Click="Save_OnClick"/>
+    </Grid>
+  </Grid>
+</Window>

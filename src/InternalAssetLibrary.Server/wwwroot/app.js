@@ -11,7 +11,11 @@ const state = {
   adminTab: 'users',
   adminAssetState: 'active',
   adminLutState: 'active',
-  debounce: null,
+  adminAssetPage: 1,
+  adminLutPage: 1,
+  adminAssetRequest: 0,
+  adminLutRequest: 0,
+  lists: { asset: { page: 1 }, user: { page: 1 } },
   realtimeSocket: null,
   realtimeConnecting: false,
   realtimeReconnectTimer: null,
@@ -31,7 +35,8 @@ const viewNames = {
   profile: ['MY ACCOUNT', '个人资料'],
   admin: ['ADMINISTRATION', '管理后台']
 };
-const categoryLabels = { bgm: 'BGM', 'sound-effect': '音效', image: '图片', video: '视频' };
+const categoryLabels = { audio: '音频', bgm: '音频', 'sound-effect': '音频', image: '图片', video: '视频' };
+const audioCount = counts => (counts.bgm || 0) + (counts['sound-effect'] || 0);
 const adminManagement = window.AdminUserManagement;
 
 function isAdminRoute(pathname = window.location.pathname) {
@@ -100,6 +105,7 @@ class ApiError extends Error {
 }
 
 async function api(path, options = {}) {
+  const requestToken = state.token;
   const headers = new Headers(options.headers || {});
   if (state.token) headers.set('Authorization', `Bearer ${state.token}`);
   let body = options.body;
@@ -114,7 +120,7 @@ async function api(path, options = {}) {
     const payload = response.status === 204 ? null : contentType.includes('json') ? await response.json() : await response.text();
     if (!response.ok) {
       const error = payload?.error;
-      if (response.status === 401 && path !== '/api/auth/login') signOut(false);
+      if (response.status === 401 && state.token === requestToken && path !== '/api/auth/login') signOut(false);
       throw new ApiError(
         response.status,
         payload?.code || error?.code || 'request_failed',
@@ -122,7 +128,7 @@ async function api(path, options = {}) {
     }
     return payload;
   } catch (error) {
-    if (error instanceof ApiError) throw error;
+    if (error.name === "AbortError" || error instanceof ApiError) throw error;
     $('#connectionBadge').classList.add('offline');
     throw new ApiError(0, 'network_error', '无法连接服务器。');
   }
@@ -193,9 +199,17 @@ async function loadMe(showPasswordRecommendation = false) {
 }
 
 function signOut(callServer = true) {
+  for (const kind of Object.keys(state.lists)) resetList(kind);
   if (callServer && state.token) api('/api/auth/logout', { method: 'POST' }).catch(() => {});
   sessionStorage.removeItem('assetLibraryToken');
   state.token = null;
+  state.adminAssetPage = state.adminLutPage = 1;
+  $('#adminIssuesOnly').checked = false;
+  state.adminAssetRequest++;
+  state.adminLutRequest++;
+  $('#adminAssetRows').replaceChildren();
+  $('#adminLutRows').replaceChildren();
+  $('#libraryHealth').replaceChildren();
   state.me = null;
   disconnectRealtime();
   if (state.avatarUrl) URL.revokeObjectURL(state.avatarUrl);
@@ -210,7 +224,6 @@ async function showView(name, { updateHistory = true } = {}) {
   if (updateHistory) updateRoute(pathForView(name));
   $$('.view').forEach(view => view.classList.toggle('active', view.id === `${name}View`));
   $$('#mainNav button').forEach(button => button.classList.toggle('active', button.dataset.view === name));
-  $('#viewEyebrow').textContent = viewNames[name][0];
   $('#viewTitle').textContent = viewNames[name][1];
   try {
     if (name === 'overview') await loadOverview();
@@ -401,13 +414,61 @@ function renderRecentUsers(items) {
   if (!items.length) root.innerHTML = '<div class="empty">暂无成员</div>';
 }
 
-async function loadAssets() {
-  const search = encodeURIComponent($('#assetSearch').value.trim());
-  const category = encodeURIComponent($('#assetCategory').value);
-  const [sort, order] = $('#assetSort').value.split('-');
-  const result = await api(`/api/assets?state=${state.assetState}&search=${search}&category=${category}&sort=${sort}&order=${order}&pageSize=100`);
-  renderAssetRows(result.items);
+function resetList(kind) {
+  const list = state.lists[kind];
+  clearTimeout(list.timer);
+  list.controller?.abort();
+  list.page = list.pages = 1;
+  $(kind === 'asset' ? '#assetRows' : '#userGrid').replaceChildren();
+  $('#' + kind + 'Empty').classList.add('hidden');
+  $('#' + kind + 'PageInfo').textContent = '';
+  $('#' + kind + 'Previous').disabled = $('#' + kind + 'Next').disabled = true;
 }
+
+async function loadList(kind, page = state.lists[kind].page) {
+  const list = state.lists[kind];
+  clearTimeout(list.timer);
+  list.controller?.abort();
+  const controller = list.controller = new AbortController();
+  const token = state.token;
+  const search = $('#' + kind + 'Search').value.trim();
+  const query = new URLSearchParams({ search, page: Math.max(1, page), pageSize: 100 });
+  if (kind === 'asset') {
+    const [sort, order] = $('#assetSort').value.split('-');
+    query.set('state', state.assetState);
+    query.set('category', $('#assetCategory').value);
+    query.set('sort', sort);
+    query.set('order', order);
+  }
+  const info = $('#' + kind + 'PageInfo');
+  const previous = $('#' + kind + 'Previous');
+  const next = $('#' + kind + 'Next');
+  previous.disabled = next.disabled = true;
+  info.textContent = '正在加载…';
+  try {
+    const result = await api('/api/' + kind + 's?' + query, { signal: controller.signal });
+    if (controller.signal.aborted || token !== state.token) return;
+    const pages = Math.max(1, Math.ceil(result.total / result.pageSize));
+    if (result.page > pages) return loadList(kind, pages);
+    if (kind === 'asset') renderAssetRows(result.items);
+    else renderUsers(result);
+    list.page = result.page;
+    list.pages = pages;
+    info.textContent = '第 ' + list.page + ' / ' + pages + ' 页 · 共 ' + result.total + ' 项';
+  } catch (error) {
+    if (controller.signal.aborted || token !== state.token) return;
+    info.textContent = '加载失败，请刷新重试';
+    throw error;
+  } finally {
+    if (list.controller === controller && !controller.signal.aborted) {
+      previous.disabled = list.page <= 1;
+      next.disabled = list.page >= (list.pages || 1);
+    }
+  }
+}
+
+const loadAssets = () => loadList('asset');
+const loadUsers = () => loadList('user');
 
 function renderAssetRows(items) {
   const body = $('#assetRows');
@@ -420,18 +481,16 @@ function renderAssetRows(items) {
     const actions = !ownsAsset || !canDelete ? '' : state.assetState === 'recycled'
       ? `<button data-asset-action="restore" data-id="${asset.id}">恢复</button><button class="danger" data-asset-action="permanent" data-id="${asset.id}">永久删除</button>`
       : `<button class="danger" data-asset-action="recycle" data-id="${asset.id}">移入回收站</button>`;
-    return `<tr><td><div class="cell-title"><strong>${escapeHtml(asset.name)}</strong><small>${escapeHtml(asset.originalFileName)}</small></div></td><td><span class="badge">${escapeHtml(categoryLabels[asset.category] || asset.category)}</span></td><td>${tags}</td><td>${escapeHtml(asset.uploadedBy.displayName || asset.uploadedBy.username)}</td><td>${formatBytes(asset.sizeBytes)}</td><td>${formatDate(asset.uploadedAt)}</td><td><div class="row-actions">${actions}</div></td></tr>`;
+    return `<tr><td><div class="cell-title"><strong>${escapeHtml(asset.name)}</strong><small>${escapeHtml(asset.originalFileName)}</small></div></td><td><span class="badge">${escapeHtml(categoryLabels[asset.category] || asset.category)}</span></td><td>${tags}</td><td>${escapeHtml(asset.uploadedBy.displayName || asset.uploadedBy.username)}</td><td>${formatBytes(asset.sizeBytes)}</td><td>${asset.purgeAfter ? '到期 ' + formatDate(asset.purgeAfter) : formatDate(asset.uploadedAt)}</td><td><div class="row-actions">${actions}</div></td></tr>`;
   }).join('');
   $('#assetEmpty').classList.toggle('hidden', items.length > 0);
 }
 
-async function loadUsers() {
-  const search = encodeURIComponent($('#userSearch').value.trim());
-  const result = await api(`/api/users?search=${search}&pageSize=100`);
+function renderUsers(result) {
   const root = $('#userGrid');
   root.innerHTML = result.items.map(user => {
     const counts = user.assetCounts || {};
-    return `<button class="user-card" data-user-id="${user.id}"><div class="user-card-top"><span class="avatar">${escapeHtml(initialFor(user))}</span><div><strong>${escapeHtml(user.displayName || user.username)}</strong><small>@${escapeHtml(user.username)} · ${user.isEnabled ? '使用中' : '已停用'}</small></div></div><p>${escapeHtml(user.bio || '暂无个人简介')}</p><div class="count-row"><span>BGM ${counts.bgm || 0}</span><span>音效 ${counts['sound-effect'] || 0}</span><span>图片 ${counts.image || 0}</span><span>视频 ${counts.video || 0}</span></div></button>`;
+    return `<button class="user-card" data-user-id="${user.id}"><div class="user-card-top"><span class="avatar">${escapeHtml(initialFor(user))}</span><div><strong>${escapeHtml(user.displayName || user.username)}</strong><small>@${escapeHtml(user.username)} · ${user.isEnabled ? '使用中' : '已停用'}</small></div></div><p>${escapeHtml(user.bio || '暂无个人简介')}</p><div class="count-row"><span>音频 ${audioCount(counts)}</span><span>图片 ${counts.image || 0}</span><span>视频 ${counts.video || 0}</span></div></button>`;
   }).join('');
   $('#userEmpty').classList.toggle('hidden', result.items.length > 0);
 }
@@ -443,7 +502,7 @@ async function openUserProfile(userId) {
     : { items: [] };
   $('#userProfileTitle').textContent = user.displayName || user.username;
   const counts = user.assetCounts || {};
-  $('#userProfileContent').innerHTML = `<div class="profile-detail"><span class="avatar large">${escapeHtml(initialFor(user))}</span><dl><dt>用户名</dt><dd>@${escapeHtml(user.username)}</dd><dt>状态</dt><dd>${user.isEnabled ? '使用中' : '已停用'}</dd><dt>简介</dt><dd>${escapeHtml(user.bio || '—')}</dd><dt>生日</dt><dd>${escapeHtml(user.birthday || '—')}</dd><dt>性别</dt><dd>${escapeHtml(user.customGender || user.gender || '—')}</dd><dt>联系方式</dt><dd>${escapeHtml(user.contact || '—')}</dd><dt>素材</dt><dd>BGM ${counts.bgm || 0} · 音效 ${counts['sound-effect'] || 0} · 图片 ${counts.image || 0} · 视频 ${counts.video || 0}</dd><dt>最近上传</dt><dd>${assets.items.slice(0, 4).map(asset => escapeHtml(asset.name)).join('、') || '—'}</dd></dl></div>`;
+  $('#userProfileContent').innerHTML = `<div class="profile-detail"><span class="avatar large">${escapeHtml(initialFor(user))}</span><dl><dt>用户名</dt><dd>@${escapeHtml(user.username)}</dd><dt>状态</dt><dd>${user.isEnabled ? '使用中' : '已停用'}</dd><dt>简介</dt><dd>${escapeHtml(user.bio || '—')}</dd><dt>生日</dt><dd>${escapeHtml(user.birthday || '—')}</dd><dt>性别</dt><dd>${escapeHtml(user.customGender || user.gender || '—')}</dd><dt>联系方式</dt><dd>${escapeHtml(user.contact || '—')}</dd><dt>素材</dt><dd>音频 ${audioCount(counts)} · 图片 ${counts.image || 0} · 视频 ${counts.video || 0}</dd><dt>最近上传</dt><dd>${assets.items.slice(0, 4).map(asset => escapeHtml(asset.name)).join('、') || '—'}</dd></dl></div>`;
   $('#userProfileDialog').showModal();
 }
 
@@ -507,28 +566,88 @@ function showAdminTab(name, { updateHistory = true } = {}) {
   tasks[state.adminTab]().catch(error => notify(error.message, 'error'));
 }
 
+function updateAdminPagination(kind, result) {
+  const pages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  $('#admin' + kind + 'PageInfo').textContent = '第 ' + result.page + ' / ' + pages + ' 页 · 共 ' + result.total + ' 项';
+  $('#admin' + kind + 'Previous').disabled = result.page <= 1;
+  $('#admin' + kind + 'Next').disabled = result.page >= pages;
+}
+
+function statusTime(value) {
+  return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
+}
+
+function retention(item) {
+  return item.purgeAfter ? `<small class="expiry">到期 ${statusTime(item.purgeAfter)}</small>` : '';
+}
+
+function mediaStatus(asset) {
+  if (asset.originalAvailability === 'missing') return '<span class="media-issue">原件缺失</span>';
+  if (!asset.hasOriginal) return '待上传原件';
+  const lines = [];
+  const labels = { queued: '排队中', processing: '生成中', failed: '失败', unavailable: '不可用' };
+  const reasons = {
+    original_object_missing: '未找到原件', preview_stream_unavailable: '无预览流',
+    ffmpeg_thumbnail_failed: '解码失败', ffmpeg_unavailable: 'FFmpeg 不可用',
+    thumbnail_backfill_failed: '服务端生成失败', thumbnail_generation_failed: '客户端生成失败',
+    proxy_generation_failed: '客户端转码失败'
+  };
+  for (const [kind, name] of [['thumbnail', '缩略图'], ['proxy', '代理']]) {
+    if (kind === 'proxy' && asset.category === 'image') continue;
+    const item = asset.derivatives?.[kind];
+    if (item?.state === 'ready') continue;
+    const failed = item?.state === 'failed';
+    const reason = item?.errorCode && (Object.hasOwn(reasons, item.errorCode) ? reasons[item.errorCode] : '请查看处理日志');
+    lines.push(`<span class="${failed ? 'media-issue' : ''}">${name}${labels[item?.state] || '状态未知'}${reason ? ' · ' + reason : ''}</span>`);
+  }
+  return lines.length ? '原件可用' + lines.join('') : '原件与预览可用';
+}
+
 async function loadAdminAssets() {
+  const request = ++state.adminAssetRequest;
   const stateName = state.adminAssetState;
-  const result = await api(`/api/assets?state=${stateName}&sort=uploaded&order=desc&pageSize=200`);
+  const page = state.adminAssetPage;
+  const issues = $('#adminIssuesOnly').checked ? '&issuesOnly=true' : '';
+  const result = await api(`/api/assets?state=${stateName}&sort=uploaded&order=desc&pageSize=100&page=${page}${issues}`);
+  if (request !== state.adminAssetRequest || stateName !== state.adminAssetState) return;
+  const lastPage = Math.max(1, Math.ceil(result.total / result.pageSize));
+  if (page > lastPage) {
+    state.adminAssetPage = lastPage;
+    return loadAdminAssets();
+  }
   $('#adminAssetRows').innerHTML = result.items.map(asset => {
     const owner = asset.uploadedBy?.displayName || asset.uploadedBy?.username || '—';
+    const thumb = asset.derivatives?.thumbnail;
+    const retry = asset.hasOriginal && thumb?.state === 'failed' && thumb.assetVersionId === asset.currentVersionId
+      ? `<button data-admin-asset-action="retry" data-id="${asset.id}" data-version="${asset.currentVersionId}">重试缩略图</button>` : '';
     const actions = stateName === 'recycled'
       ? `<button data-admin-asset-action="restore" data-id="${asset.id}">恢复</button><button class="danger" data-admin-asset-action="permanent" data-id="${asset.id}">永久删除</button>`
-      : `<button class="danger" data-admin-asset-action="recycle" data-id="${asset.id}">移入回收站</button>`;
-    return `<tr><td><div class="cell-title"><strong>${escapeHtml(asset.name)}</strong><small>${escapeHtml(asset.originalFileName)}</small></div></td><td>${escapeHtml(categoryLabels[asset.category] || asset.category)}</td><td>${escapeHtml(owner)}</td><td>${formatBytes(asset.sizeBytes)}</td><td>${formatDate(stateName === 'recycled' ? asset.recycledAt : asset.uploadedAt)}</td><td><div class="row-actions">${actions}</div></td></tr>`;
+      : `${retry}<button class="danger" data-admin-asset-action="recycle" data-id="${asset.id}">移入回收站</button>`;
+    return `<tr><td><div class="cell-title"><strong>${escapeHtml(asset.name)}</strong><small>${escapeHtml(asset.originalFileName)}</small></div></td><td>${escapeHtml(categoryLabels[asset.category] || asset.category)}</td><td>${escapeHtml(owner)}</td><td>${formatBytes(asset.sizeBytes)}</td><td class="media-status">${mediaStatus(asset)}</td><td>${stateName === 'recycled' ? formatDate(asset.recycledAt) + retention(asset) : formatDate(asset.uploadedAt)}</td><td><div class="row-actions">${actions}</div></td></tr>`;
   }).join('');
   $('#adminAssetEmpty').classList.toggle('hidden', result.items.length > 0);
+  updateAdminPagination('Asset', result);
 }
 
 async function loadAdminLuts() {
-  const result = await api(`/api/luts?state=${state.adminLutState}&pageSize=200`);
+  const request = ++state.adminLutRequest;
+  const stateName = state.adminLutState;
+  const page = state.adminLutPage;
+  const result = await api(`/api/luts?state=${stateName}&pageSize=200&page=${page}`);
+  if (request !== state.adminLutRequest || stateName !== state.adminLutState) return;
+  const lastPage = Math.max(1, Math.ceil(result.total / result.pageSize));
+  if (page > lastPage) {
+    state.adminLutPage = lastPage;
+    return loadAdminLuts();
+  }
   $('#adminLutRows').innerHTML = result.items.map(lut => {
     const actions = state.adminLutState === 'recycled'
       ? `<button data-admin-lut-action="restore" data-id="${lut.id}">恢复</button><button class="danger" data-admin-lut-action="permanent" data-id="${lut.id}">永久删除</button>`
       : `<button class="danger" data-admin-lut-action="recycle" data-id="${lut.id}">移入回收站</button>`;
-    return `<tr><td>${escapeHtml(lut.name)}</td><td>${escapeHtml(lut.originalFileName)}</td><td>${escapeHtml(lut.uploadedBy?.displayName || lut.uploadedBy?.username || '—')}</td><td>${formatBytes(lut.sizeBytes)}</td><td>${formatDate(lut.updatedAt)}</td><td><div class="row-actions">${actions}</div></td></tr>`;
+    return `<tr><td>${escapeHtml(lut.name)}</td><td>${escapeHtml(lut.originalFileName)}</td><td>${escapeHtml(lut.uploadedBy?.displayName || lut.uploadedBy?.username || '—')}</td><td>${formatBytes(lut.sizeBytes)}</td><td>${stateName === 'recycled' ? formatDate(lut.recycledAt) + retention(lut) : formatDate(lut.updatedAt)}</td><td><div class="row-actions">${actions}</div></td></tr>`;
   }).join('');
   $('#adminLutEmpty').classList.toggle('hidden', result.items.length > 0);
+  updateAdminPagination('Lut', result);
 }
 
 async function loadAdminTags() {
@@ -569,7 +688,37 @@ function fillAdminSettings(settings) {
   $('#settingSignedUrlMinutes').value = settings.signedUrlLifetimeMinutes;
 }
 
+let healthRequest = 0;
+async function loadLibraryHealth() {
+  const request = ++healthRequest;
+  const token = state.token;
+  const panel = $('#libraryHealth');
+  panel.textContent = '读取运行状态…';
+  try {
+    const info = await api('/api/admin/library-health');
+    if (token !== state.token || request !== healthRequest) return;
+    const storage = info.available == null ? '检测超时' : info.available ? '可访问' : '不可访问';
+    const result = { running: '进行中', failed: '失败', interrupted: '中断', verified: '已上传并核对', unknown: '本次启动后暂无记录' };
+    const backup = !info.backupSupported ? '不适用' : !info.backupsEnabled ? '未启用'
+      : [result[info.backup.state], info.backup.changedAt && statusTime(info.backup.changedAt)].filter(Boolean).join(' · ');
+    const lastSuccess = info.backup.lastSuccess && info.backup.state !== 'verified' ? ' · 上次成功 ' + statusTime(info.backup.lastSuccess) : '';
+    const lines = [
+      `对象存储 · ${info.storage} · ${storage} · ${statusTime(info.checkedAt)}`,
+      `自动备份 · ${backup}${lastSuccess}`,
+      `原件缺失 ${info.counts.missing} · 预览失败 ${info.counts.failed} · 待清理对象 ${info.counts.pendingDeletions} · 缩略图回填${info.thumbnailBackfill ? '已启用' : '已暂停'}`
+    ];
+    panel.replaceChildren(...lines.map(text => {
+      const line = document.createElement('div');
+      line.textContent = text;
+      return line;
+    }));
+  } catch {
+    if (token === state.token && request === healthRequest) panel.textContent = '运行状态暂不可用';
+  }
+}
+
 async function loadAdminSettings() {
+  void loadLibraryHealth();
   fillAdminSettings(await api('/api/admin/settings'));
 }
 
@@ -662,6 +811,7 @@ function inferCategory(fileName) {
   const extension = fileName.split('.').pop()?.toLowerCase();
   if (['jpg','jpeg','png','gif','webp','bmp','tiff','tif','svg','ai','eps','psd'].includes(extension)) return 'image';
   if (['mp4','mkv','mov','avi','wmv','flv','webm'].includes(extension)) return 'video';
+  if (['mp3','aac','ogg','m4a','flac','ape','wav','alac','caf'].includes(extension)) return 'bgm';
   return '';
 }
 
@@ -704,28 +854,52 @@ $('#adminTabs').addEventListener('click', event => {
   const button = event.target.closest('[data-admin-tab]');
   if (button) showAdminTab(button.dataset.adminTab);
 });
+$('#adminIssuesOnly').addEventListener('change', () => {
+  state.adminAssetPage = 1;
+  loadAdminAssets().catch(error => notify(error.message, 'error'));
+});
 $('#adminAssetStateTabs').addEventListener('click', event => {
   const button = event.target.closest('[data-state]'); if (!button) return;
   state.adminAssetState = button.dataset.state;
+  state.adminAssetPage = 1;
   $$('#adminAssetStateTabs button').forEach(item => item.classList.toggle('active', item === button));
   loadAdminAssets().catch(error => notify(error.message, 'error'));
 });
 $('#adminLutStateTabs').addEventListener('click', event => {
   const button = event.target.closest('[data-state]'); if (!button) return;
   state.adminLutState = button.dataset.state;
+  state.adminLutPage = 1;
   $$('#adminLutStateTabs button').forEach(item => item.classList.toggle('active', item === button));
   loadAdminLuts().catch(error => notify(error.message, 'error'));
 });
+$$('[data-admin-page]').forEach(button => button.addEventListener('click', () => {
+  if (button.disabled) return;
+  const assets = button.dataset.adminPage === 'assets';
+  const key = assets ? 'adminAssetPage' : 'adminLutPage';
+  state[key] = Math.max(1, state[key] + Number(button.dataset.step));
+  (assets ? loadAdminAssets() : loadAdminLuts()).catch(error => notify(error.message, 'error'));
+}));
 $('#adminAssetRows').addEventListener('click', async event => {
   const button = event.target.closest('[data-admin-asset-action]'); if (!button) return;
   const id = button.dataset.id;
   try {
+    if (button.dataset.adminAssetAction === 'retry') {
+      button.disabled = true;
+      try {
+        await api(`/api/assets/${id}/derivatives/thumbnail/retry`, {
+          method: 'POST', body: { assetVersionId: button.dataset.version, serverBackfill: true }
+        });
+        notify('缩略图已加入队列');
+        await loadAdminAssets();
+      } finally { button.disabled = false; }
+      return;
+    }
     if (button.dataset.adminAssetAction === 'recycle') {
       if (!confirm('将该素材移入回收站？')) return;
       await api(`/api/assets/${id}`, { method: 'DELETE' });
     } else if (button.dataset.adminAssetAction === 'restore') {
       await api(`/api/assets/${id}/restore`, { method: 'POST' });
-    } else {
+    } else if (button.dataset.adminAssetAction === 'permanent') {
       if (!confirm('永久删除该素材及其对象，无法恢复。确定继续？')) return;
       await api(`/api/assets/${id}/permanent`, { method: 'DELETE' });
     }
@@ -776,20 +950,35 @@ $('#adminSettingsForm').addEventListener('submit', async event => {
   if (!confirm('保存并立即应用这些服务端业务设置？备份、保留周期、配额与登录策略都会更新。')) return;
   try {
     fillAdminSettings(await api('/api/admin/settings', { method: 'PUT', body: payload }));
+    void loadLibraryHealth();
     notify('服务端设置已保存并生效');
   } catch (error) { notify(error.message, 'error'); }
 });
 
 $('#assetStateTabs').addEventListener('click', event => {
   const button = event.target.closest('[data-state]'); if (!button) return;
+  resetList('asset');
   state.assetState = button.dataset.state;
   $$('#assetStateTabs button').forEach(item => item.classList.toggle('active', item === button));
   loadAssets().catch(error => notify(error.message, 'error'));
 });
-['assetSearch','assetCategory','assetSort'].forEach(id => $(`#${id}`).addEventListener(id === 'assetSearch' ? 'input' : 'change', () => {
-  clearTimeout(state.debounce); state.debounce = setTimeout(() => loadAssets().catch(error => notify(error.message, 'error')), 220);
+for (const kind of ['asset', 'user']) {
+  const list = state.lists[kind];
+  $('#' + kind + 'Search').addEventListener('input', () => {
+    resetList(kind);
+    list.timer = setTimeout(() => loadList(kind).catch(error => notify(error.message, 'error')), 220);
+  });
+}
+for (const id of ['assetCategory', 'assetSort']) {
+  $('#' + id).addEventListener('change', () => {
+    resetList('asset');
+    loadAssets().catch(error => notify(error.message, 'error'));
+  });
+}
+$$('[data-list]').forEach(button => button.addEventListener('click', () => {
+  const kind = button.dataset.list;
+  loadList(kind, state.lists[kind].page + Number(button.dataset.step)).catch(error => notify(error.message, 'error'));
 }));
-$('#userSearch').addEventListener('input', () => { clearTimeout(state.debounce); state.debounce = setTimeout(() => loadUsers().catch(error => notify(error.message, 'error')), 220); });
 $('#userGrid').addEventListener('click', event => { const card = event.target.closest('[data-user-id]'); if (card) openUserProfile(card.dataset.userId).catch(error => notify(error.message, 'error')); });
 
 $('#assetRows').addEventListener('click', async event => {

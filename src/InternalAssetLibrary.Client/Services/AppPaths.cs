@@ -2,7 +2,7 @@ namespace InternalAssetLibrary.Client.Services;
 
 internal static class AppPaths
 {
-    private static readonly string Root = Path.Combine(
+    private static readonly string Root = LocalTestProfile.Enabled ? Path.Combine(AppContext.BaseDirectory, "test-data") : Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "FengchenWD",
         "InternalAssetLibrary");
@@ -39,7 +39,11 @@ internal static class AppPaths
 
     public static string EditorCacheDirectory => Path.Combine(EditorDirectory, "cache");
 
+#if ISOLATED_TEST_DISTRIBUTION
+    public static string UpdateDownloadDirectory => Path.Combine(InternalAssetLibrary.Core.IsolatedUpdateStorage.ProfileRoot(AppContext.BaseDirectory), "updates");
+#else
     public static string UpdateDownloadDirectory => Path.Combine(Root, "updates");
+#endif
 
     public static string UpdateTransactionsDirectory => Path.Combine(UpdateDownloadDirectory, "transactions");
 

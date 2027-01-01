@@ -1,4 +1,5 @@
-using Avalonia.Threading;
+using InternalAssetLibrary.Client.Core.Http;
+﻿using Avalonia.Threading;
 using InternalAssetLibrary.Client.Core.Realtime;
 using InternalAssetLibrary.Client.Services;
 using InternalAssetLibrary.Contracts;
@@ -13,6 +14,9 @@ public sealed partial class MainWindow
         Interval = TimeSpan.FromMilliseconds(350)
     };
     private LibraryRealtimeClient? _realtimeClient;
+    private readonly HashSet<Guid> _changedAssets = [];
+    private bool _refreshingRealtime;
+    private readonly HashSet<Guid> _changedPreviews = [];
     private bool _pendingRealtimeCurrentUserRefresh;
 
     private void InitializeRealtimeUi()
@@ -41,6 +45,8 @@ public sealed partial class MainWindow
     {
         _realtimeRefreshTimer.Stop();
         _pendingRealtimeScopes.Clear();
+        _changedAssets.Clear();
+        _changedPreviews.Clear();
         _pendingRealtimeCurrentUserRefresh = false;
         var client = _realtimeClient;
         _realtimeClient = null;
@@ -73,6 +79,16 @@ public sealed partial class MainWindow
                 return;
             }
 
+            if (eventArgs.Notification.Scope == LibraryChangeScopes.Assets)
+                _changedAssets.Add(eventArgs.Notification.EntityId ?? Guid.Empty);
+            if (eventArgs.Notification.Scope == LibraryChangeScopes.Derivatives)
+            {
+                _changedPreviews.Add(eventArgs.Notification.EntityId ?? Guid.Empty);
+                _cloudDirectoryCache.Clear();
+            }
+            else if (eventArgs.Notification.Scope is LibraryChangeScopes.Assets or LibraryChangeScopes.Tags
+                or LibraryChangeScopes.Users or LibraryChangeScopes.Profiles)
+                InvalidateCloudNavigationCache();
             _pendingRealtimeScopes.Add(eventArgs.Notification.Scope);
             if (eventArgs.Notification.Scope is LibraryChangeScopes.Users or LibraryChangeScopes.Profiles &&
                 (eventArgs.Notification.EntityId is null ||
@@ -93,10 +109,19 @@ public sealed partial class MainWindow
             _pendingRealtimeScopes.Count == 0 && !_pendingRealtimeCurrentUserRefresh)
         {
             _pendingRealtimeScopes.Clear();
+            _changedAssets.Clear();
+            _changedPreviews.Clear();
             _pendingRealtimeCurrentUserRefresh = false;
             return;
         }
 
+        // Keep changes queued while a previous batch is awaiting the server.
+        if (_refreshingRealtime) return;
+        _refreshingRealtime = true;
+        var changedAssets = _changedAssets.ToArray();
+        var changedPreviews = _changedPreviews.ToArray();
+        _changedAssets.Clear();
+        _changedPreviews.Clear();
         var scopes = _pendingRealtimeScopes.ToHashSet(StringComparer.OrdinalIgnoreCase);
         _pendingRealtimeScopes.Clear();
         var refreshCurrentUser = _pendingRealtimeCurrentUserRefresh;
@@ -137,7 +162,13 @@ public sealed partial class MainWindow
             var tasks = new List<Task>();
             if (refreshAssets && SharedPage.IsVisible)
             {
-                tasks.Add(RefreshCloudLibraryAsync());
+                var tagsChanged = scopes.Contains(LibraryChangeScopes.Tags);
+                if (changedAssets.Length > 0 && (refreshUsers || tagsChanged || _cloudCategoryFilterIndex == 5))
+                    tasks.Add(RefreshCloudLibraryAsync());
+                else if (tagsChanged || refreshUsers || changedPreviews.Contains(Guid.Empty))
+                    tasks.Add(RefreshCloudAssetsAsync());
+                else if (_cloudCategoryFilterIndex != 5)
+                    tasks.Add(RefreshChangedAssetsAsync(changedAssets, changedPreviews));
             }
             else if (refreshUsers && SharedPage.IsVisible)
             {
@@ -201,6 +232,100 @@ public sealed partial class MainWindow
                 "实时刷新失败：{0}",
                 UserMessage(exception));
         }
+        finally
+        {
+            _refreshingRealtime = false;
+            if (_pendingRealtimeScopes.Count > 0 && !_shutdownStarted)
+                _realtimeRefreshTimer.Start();
+        }
+    }
+
+    private async Task RefreshChangedAssetsAsync(Guid[] changes, Guid[] previews)
+    {
+        var api = _api;
+        var user = _currentUser?.Id;
+        var directory = _directory;
+        var version = _cloudRequestVersion;
+        if (api == null || user == null) return;
+        // Older servers use the same scope for folders and files.
+        if (changes.Contains(Guid.Empty) || changes.Length > 6 || _cloudFolders.Any(f => changes.Contains(f.Id)))
+        {
+            await RefreshCloudLibraryAsync();
+            return;
+        }
+        if (directory == null || _cloudRefreshCancellation != null)
+        {
+            if (changes.Length > 0) await RefreshCloudLibraryAsync();
+            else await RefreshCloudAssetsAsync();
+            return;
+        }
+        var query = directory.Query;
+        var items = directory.Result.Items.ToDictionary(item => item.Id);
+        var ids = changes.Union(previews.Where(items.ContainsKey)).ToArray();
+        if (ids.Length == 0) return;
+        if (ids.Length > 6 || changes.Length > 0 && (directory.HasMore || query.IncludeDescendantFolders ||
+            !string.IsNullOrWhiteSpace(query.Search) || query.Tag != null || query.AnyTags != null ||
+            query.UploadedFrom != null || query.UploadedTo != null || query.UploaderId != null))
+        {
+            if (changes.Length > 0) await RefreshCloudLibraryAsync();
+            else await RefreshCloudAssetsAsync();
+            return;
+        }
+
+        bool StillCurrent() => api == _api && user == _currentUser?.Id && !_shutdownStarted &&
+            SharedPage.IsVisible && _cloudCategoryFilterIndex != 5 && ReferenceEquals(directory, _directory) &&
+            version == _cloudRequestVersion && _cloudRefreshCancellation == null;
+
+        foreach (var id in ids)
+        {
+            ApiAsset asset;
+            try { asset = await api.GetAssetAsync(id); }
+            catch (HttpRequestException e) when (e.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                // A new folder, lost access or a purged item cannot be inferred from this notification.
+                if (StillCurrent()) await RefreshCloudLibraryAsync();
+                return;
+            }
+            if (!StillCurrent()) return;
+            if (!changes.Contains(id) && (asset.State != ApiAssetState.Active ||
+                asset.CurrentVersionId != items[id].CurrentVersionId || asset.FolderId != items[id].FolderId ||
+                asset.Category != items[id].Category))
+            {
+                await RefreshCloudAssetsAsync();
+                return;
+            }
+            if (!changes.Contains(id))
+            {
+                items[id] = asset;
+                continue;
+            }
+            if (asset.State != ApiAssetState.Active || query.RootOnly && asset.FolderId != null ||
+                query.FolderId != null && asset.FolderId != query.FolderId ||
+                (query.AudioOnly ? asset.Category is not (ApiAssetCategory.Bgm or ApiAssetCategory.SoundEffect)
+                                 : query.Category != null && asset.Category != query.Category))
+                items.Remove(id);
+            else
+                items[id] = asset;
+        }
+        var result = directory.Result;
+        if (changes.Length == 0)
+        {
+            ShowDirectory(directory with { Result = result with { Items = result.Items.Select(i => items[i.Id]).ToArray() } });
+            return;
+        }
+        var sorted = items.Values.ToArray();
+        Array.Sort(sorted, (left, right) =>
+        {
+            var order = query.Sort switch
+            {
+                ApiAssetSort.Name => StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name),
+                ApiAssetSort.Size => left.SizeBytes.CompareTo(right.SizeBytes),
+                _ => left.UploadedAt.CompareTo(right.UploadedAt)
+            };
+            if (order == 0) return left.Id.CompareTo(right.Id);
+            return query.Order == ApiSortOrder.Descending ? -order : order;
+        });
+        ShowDirectory(directory with { Result = result with { Items = sorted, Total = sorted.Length } });
     }
 
     private async Task RefreshAfterRealtimeReconnectAsync(object? expectedClient)

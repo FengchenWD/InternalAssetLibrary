@@ -4,10 +4,11 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>1.2.0</Version>
-    <AssemblyTitle>云汀素材管理工具更新助手</AssemblyTitle>
-    <Product>云汀素材管理工具更新助手</Product>
-    <Description>云汀素材管理工具静默更新与恢复组件</Description>
+    <Version>3.0.0</Version>
+    <FileVersion>3.0.0.9</FileVersion>
+    <AssemblyTitle>汀五素材管理器更新助手</AssemblyTitle>
+    <Product>汀五素材管理器更新助手</Product>
+    <Description>汀五素材管理器静默更新与恢复组件</Description>
     <Company>风尘WD(FengchenWD)</Company>
   </PropertyGroup>
 

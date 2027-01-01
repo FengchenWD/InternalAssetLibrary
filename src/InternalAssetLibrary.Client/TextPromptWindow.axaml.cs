@@ -37,12 +37,12 @@ public sealed partial class TextPromptWindow : Window
 
     private void ValueBox_OnKeyDown(object? sender, KeyEventArgs eventArgs)
     {
-        if (eventArgs.Key == Key.Enter)
+        if (ShortcutRuntime.Matches("dialog.confirm",eventArgs))
         {
             Close(ValueBox.Text);
             eventArgs.Handled = true;
         }
-        else if (eventArgs.Key == Key.Escape)
+        else if (ShortcutRuntime.Matches("dialog.cancel",eventArgs))
         {
             Close(null);
             eventArgs.Handled = true;

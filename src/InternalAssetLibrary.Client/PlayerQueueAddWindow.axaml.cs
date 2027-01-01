@@ -28,9 +28,10 @@ public sealed partial class PlayerQueueAddWindow : Window
         UpdateResponsiveLayout(Width);
     }
 
-    public PlayerQueueAddWindow(IEnumerable<LocalAsset> assets)
+    public PlayerQueueAddWindow(IEnumerable<LocalAsset> assets, bool openFiles = false)
         : this()
     {
+        if (openFiles) { Title="打开媒体文件"; QueuePickerTitle.Text="打开媒体文件"; AddSelectedButton.Content="打开已选素材"; }
         _allAssets.AddRange(assets
             .Select(asset => new PlayerQueueAssetOption(asset))
             .OrderBy(asset => asset.FullPath, PathComparer));

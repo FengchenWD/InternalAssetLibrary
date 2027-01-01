@@ -31,6 +31,38 @@ public sealed class MediaThumbnailService
 
     public MediaToolAvailability FfmpegAvailability => MediaToolLocator.Locate(_ffmpegExecutable);
 
+    public static (int Width, int Height) ReadImageDimensions(string path)
+    {
+        // Read the original header, never report the resized preview dimensions.
+        try
+        {
+            using var stream = File.OpenRead(path);
+            using var codec = SKCodec.Create(stream);
+            return codec == null ? default : (codec.Info.Width, codec.Info.Height);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return default;
+        }
+    }
+
+    public StaticImageThumbnail? FindCachedWaveform(string sourcePath, int preferredWidth)
+    {
+        var file = new FileInfo(sourcePath);
+        if (!file.Exists) return null;
+        var modified = new DateTimeOffset(file.LastWriteTimeUtc, TimeSpan.Zero);
+        // Prefer the current tier, then reuse existing artwork while higher detail is pending.
+        foreach (var width in new[] { preferredWidth, 1024, 960, 640, 320 }.Distinct())
+        {
+            var key = CreateCacheKey(file.FullName, modified, file.Length, width, "waveform-v5");
+            var path = Path.Combine(_cacheDirectory, key + ".webp");
+            if (ReadThumbnail(path, modified, true, width) is not { } cached) continue;
+            Touch(path);
+            return cached;
+        }
+        return null;
+    }
+
     public async Task<StaticImageThumbnail?> GetOrCreateWaveformAsync(
         string sourcePath,
         int maximumWidth = 960,
@@ -49,6 +81,17 @@ public sealed class MediaThumbnailService
             return null;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        var cachedWriteTime = new DateTimeOffset(source.LastWriteTimeUtc, TimeSpan.Zero);
+        var cachedPath = Path.Combine(_cacheDirectory,
+            CreateCacheKey(fullPath, cachedWriteTime, source.Length, maximumWidth, "waveform-v5") + ".webp");
+        if (ReadThumbnail(cachedPath, cachedWriteTime, fromCache: true, maximumWidth) is { } ready)
+        {
+            Touch(cachedPath);
+            return ready;
+        }
+
+        // Cached artwork must not wait behind unrelated, uncached FFmpeg work.
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -145,6 +188,16 @@ public sealed class MediaThumbnailService
             {
                 return direct;
             }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var cachedWriteTime = new DateTimeOffset(source.LastWriteTimeUtc, TimeSpan.Zero);
+        var cachedPath = Path.Combine(_cacheDirectory,
+            CreateCacheKey(fullPath, cachedWriteTime, source.Length, maximumEdge) + ".webp");
+        if (ReadThumbnail(cachedPath, cachedWriteTime, fromCache: true, maximumEdge) is { } ready)
+        {
+            Touch(cachedPath);
+            return ready;
         }
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);

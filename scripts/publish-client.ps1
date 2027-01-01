@@ -326,11 +326,11 @@ try {
     )
 
     $offlineFeed = Join-Path $projectRoot 'artifacts\nuget-offline'
-    $websiteOfflineFeed = Join-Path $projectRoot 'deployment\nuget-offline'
+    $deploymentOfflineFeed = Join-Path $projectRoot 'deployment\nuget-offline'
     if (Test-Path -LiteralPath $offlineFeed -PathType Container) {
         $restoreSources = @('--source', $offlineFeed)
-        if (Test-Path -LiteralPath $websiteOfflineFeed -PathType Container) {
-            $restoreSources += @('--source', $websiteOfflineFeed)
+        if (Test-Path -LiteralPath $deploymentOfflineFeed -PathType Container) {
+            $restoreSources += @('--source', $deploymentOfflineFeed)
         }
         & dotnet @restoreArguments @restoreSources
         $restoreExitCode = $LASTEXITCODE
@@ -391,8 +391,8 @@ try {
     )
     if (Test-Path -LiteralPath $offlineFeed -PathType Container) {
         $restoreSources = @('--source', $offlineFeed)
-        if (Test-Path -LiteralPath $websiteOfflineFeed -PathType Container) {
-            $restoreSources += @('--source', $websiteOfflineFeed)
+        if (Test-Path -LiteralPath $deploymentOfflineFeed -PathType Container) {
+            $restoreSources += @('--source', $deploymentOfflineFeed)
         }
         & dotnet @updaterRestoreArguments @restoreSources
     } else {
@@ -486,6 +486,12 @@ try {
     Copy-Item `
         -LiteralPath (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md') `
         -Destination (Join-Path $stagingDirectory 'THIRD_PARTY_NOTICES.md')
+    foreach ($document in @('CHANGELOG.md', 'RELEASE_NOTES.md')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot $document) -Destination (Join-Path $stagingDirectory $document)
+    }
+    foreach ($recovery in @('RECOVER_INTERRUPTED_UPDATE.cmd', 'Recover-InterruptedUpdate.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot ('packaging/windows/' + $recovery)) -Destination (Join-Path $stagingDirectory $recovery)
+    }
     $licensePrefix = [IO.Path]::GetFullPath($stagingLicensesDirectory) + [IO.Path]::DirectorySeparatorChar
     $licenseEntries = @(
         Get-ChildItem -LiteralPath $stagingLicensesDirectory -File -Recurse |
@@ -625,7 +631,7 @@ try {
             throw "Inno Setup 6 编译器数字签名无效：$innoCompiler"
         }
 
-        & $innoCompiler "/DAppVersion=$Version" "/DSourceDirectory=$stagingDirectory" "/DOutputDirectory=$releaseDirectory" $installerScript
+        & $innoCompiler "/DAppVersion=$Version" '/DNativeLibrariesBundled=1' "/DSourceDirectory=$stagingDirectory" "/DOutputDirectory=$releaseDirectory" $installerScript
         if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup 编译失败，退出代码：$LASTEXITCODE"
         }
@@ -663,7 +669,7 @@ try {
 
     $releaseManifestPath = Join-Path $releaseDirectory 'manifest.json'
     [ordered]@{
-        product = '云汀素材管理工具'
+        product = '汀五素材管理器'
         version = $Version
         deliveryType = 'installer'
         runtimeIdentifier = $runtimeIdentifier

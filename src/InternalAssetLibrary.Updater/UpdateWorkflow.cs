@@ -12,7 +12,11 @@ namespace InternalAssetLibrary.Updater;
 internal sealed class UpdateWorkflow
 {
     internal const int TransactionSchemaVersion = 1;
+#if ISOLATED_TEST_DISTRIBUTION
+    internal const string ProductRegistrySubKey = @"Software\FengchenWD\InternalAssetLibrary.R2Test";
+#else
     internal const string ProductRegistrySubKey = @"Software\FengchenWD\InternalAssetLibrary";
+#endif
     internal const string ClientExecutableName = "InternalAssetLibrary.Client.exe";
     private static readonly TimeSpan ClientExitTimeout = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan InstallerTimeout = TimeSpan.FromMinutes(10);
@@ -24,10 +28,17 @@ internal sealed class UpdateWorkflow
 
     public UpdateWorkflow()
     {
+#if ISOLATED_TEST_DISTRIBUTION
+        using var isolatedInstall = Registry.CurrentUser.OpenSubKey(ProductRegistrySubKey);
+        var isolatedDirectory = isolatedInstall?.GetValue("InstallLocation") as string
+            ?? throw new InvalidOperationException("请先安装本轮隔离测试版，再运行测试更新器。");
+        _applicationRoot = IsolatedUpdateStorage.ProfileRoot(isolatedDirectory);
+#else
         _applicationRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "FengchenWD",
             "InternalAssetLibrary");
+#endif
         _updatesRoot = Path.Combine(_applicationRoot, "updates");
         _diagnosticsRoot = Path.Combine(_applicationRoot, "diagnostics");
     }
@@ -35,18 +46,41 @@ internal sealed class UpdateWorkflow
     public async Task RunAsync(string transactionPath, CancellationToken cancellationToken = default)
     {
         var transaction = await LoadAndValidateAsync(transactionPath, cancellationToken).ConfigureAwait(false);
+        var journalPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(transactionPath))!, "updater-state.json");
+        await using var operationLock = new FileStream(journalPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var previous = await UpdateJournal.ReadAsync(journalPath, cancellationToken).ConfigureAwait(false);
+        if (previous is not null)
+        {
+            if (previous.TransactionId != transaction.TransactionId) throw new InvalidDataException("Update journal identity mismatch.");
+            if (previous.Phase is "completed" or "rolled-back") return;
+            if (await HasHealthConfirmationAsync(transaction).ConfigureAwait(false))
+            { await new UpdateJournal(transaction.TransactionId, "completed").SaveAsync(journalPath, cancellationToken); return; }
+            await WaitForJournalInstallerAsync(previous, transaction, cancellationToken).ConfigureAwait(false);
+            await StopJournalClientAsync(previous, transaction).ConfigureAwait(false);
+            await new UpdateJournal(transaction.TransactionId, "recovering").SaveAsync(journalPath, cancellationToken);
+            var recovered = await TryRestoreAsync(transaction, cancellationToken, journalPath).ConfigureAwait(false);
+            await new UpdateJournal(transaction.TransactionId, recovered ? "rolled-back" : "recovery-failed").SaveAsync(journalPath, cancellationToken);
+            if (!recovered) throw new IOException("中断更新的恢复失败。保留快照和日志，禁止继续安装或启动未验证程序。");
+            return;
+        }
         await AppendDiagnosticAsync($"开始更新事务 {transaction.TransactionId:N}。 Starting update transaction {transaction.TransactionId:N}.").ConfigureAwait(false);
         await WaitForClientExitAsync(transaction, cancellationToken).ConfigureAwait(false);
         await VerifyPackageAsync(transaction.TargetPackage, cancellationToken).ConfigureAwait(false);
+        await new UpdateJournal(transaction.TransactionId, "installing").SaveAsync(journalPath, cancellationToken);
 
         Process? updatedClient = null;
         try
         {
-            await RunInstallerAsync(transaction.TargetPackage.InstallerPath, transaction.InstallDirectory, cancellationToken)
+            await RunInstallerAsync(transaction.TargetPackage.InstallerPath, transaction.InstallDirectory, cancellationToken,
+                process => new UpdateJournal(transaction.TransactionId, "installing", InstallerPid: process.Id,
+                    InstallerStartedUtc: process.StartTime.ToUniversalTime()).SaveAsync(journalPath, cancellationToken))
                 .ConfigureAwait(false);
             updatedClient = StartClient(transaction.ClientExecutablePath, transaction.TransactionId);
+            await new UpdateJournal(transaction.TransactionId, "awaiting-health", updatedClient.Id,
+                updatedClient.StartTime.ToUniversalTime()).SaveAsync(journalPath, cancellationToken);
             await WaitForHealthConfirmationAsync(transaction, updatedClient, cancellationToken).ConfigureAwait(false);
-            CleanupInstallerCache(transaction.TargetPackage.InstallerPath);
+            await new UpdateJournal(transaction.TransactionId, "completed").SaveAsync(journalPath, cancellationToken);
+            // The previous verified installer remains available for explicit rollback.
             await AppendDiagnosticAsync($"更新事务 {transaction.TransactionId:N} 已完成。 Update transaction {transaction.TransactionId:N} completed.")
                 .ConfigureAwait(false);
         }
@@ -54,17 +88,51 @@ internal sealed class UpdateWorkflow
         {
             await AppendDiagnosticAsync($"更新失败。 Update failed: {updateException}").ConfigureAwait(false);
             await StopOwnedProcessAsync(updatedClient).ConfigureAwait(false);
-            var restored = await TryRestoreAsync(transaction, cancellationToken).ConfigureAwait(false);
-            if (!restored && File.Exists(transaction.ClientExecutablePath))
-            {
-                _ = StartClient(transaction.ClientExecutablePath, transactionId: null);
-            }
+            var restored = await TryRestoreAsync(transaction, cancellationToken, journalPath).ConfigureAwait(false);
+            await new UpdateJournal(transaction.TransactionId, restored ? "rolled-back" : "recovery-failed").SaveAsync(journalPath, cancellationToken);
 
             throw new InvalidOperationException(
                 restored
                     ? "更新失败，已恢复原客户端。 The update failed and the previous client version was restored."
                     : "更新失败且自动恢复未成功，请保留诊断日志并手动覆盖安装。 The update failed and verified recovery did not succeed.",
                 updateException);
+        }
+    }
+
+    private static async Task<bool> HasHealthConfirmationAsync(ClientUpdateTransaction transaction) =>
+        File.Exists(transaction.HealthConfirmationPath) &&
+        (await File.ReadAllTextAsync(transaction.HealthConfirmationPath).ConfigureAwait(false)).Trim() == transaction.TransactionId.ToString("N");
+
+    private static async Task StopJournalClientAsync(UpdateJournal journal, ClientUpdateTransaction transaction)
+    {
+        if (journal.ClientPid is not { } pid || journal.ClientStartedUtc is not { } started) return;
+        Process client;
+        try { client = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return; }
+        if (Math.Abs((client.StartTime.ToUniversalTime() - started).TotalSeconds) > 2 ||
+            !PathsEqual(client.MainModule?.FileName ?? "", transaction.ClientExecutablePath))
+        { client.Dispose(); throw new InvalidDataException("Recovery process identity mismatch; no process was stopped."); }
+        await StopOwnedProcessAsync(client).ConfigureAwait(false);
+    }
+
+    private static async Task WaitForJournalInstallerAsync(UpdateJournal journal, ClientUpdateTransaction transaction, CancellationToken token)
+    {
+        if (journal.Phase == "installing" && journal.InstallerPid is null)
+            throw new IOException("安装器启动身份尚未落盘。先确认安装器已结束，再使用留存安装包手动恢复；禁止并发覆盖。");
+        if (journal.InstallerPid is not { } pid || journal.InstallerStartedUtc is not { } started) return;
+        Process installer;
+        try { installer = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return; }
+        using (installer)
+        {
+            if (installer.HasExited) return;
+            if (Math.Abs((installer.StartTime.ToUniversalTime() - started).TotalSeconds) > 2 ||
+                !(PathsEqual(installer.MainModule?.FileName ?? "", transaction.TargetPackage.InstallerPath) ||
+                  transaction.RollbackPackage is { } rollback && PathsEqual(installer.MainModule?.FileName ?? "", rollback.InstallerPath)))
+                throw new InvalidDataException("Installer recovery identity mismatch; no files were restored.");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(InstallerTimeout);
+            await installer.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
         }
     }
 
@@ -98,6 +166,12 @@ internal sealed class UpdateWorkflow
         {
             throw new InvalidDataException("The update transaction header is invalid or expired.");
         }
+        if (transaction.SignedRelease is { } release &&
+            (!ClientReleaseSignature.Verify(release) || release.Version != transaction.TargetPackage.Version ||
+             release.InstallerSizeBytes != transaction.TargetPackage.InstallerSizeBytes ||
+             !release.InstallerSha256.Equals(transaction.TargetPackage.InstallerSha256, StringComparison.OrdinalIgnoreCase) ||
+             !release.InstallerFileName.Equals(Path.GetFileName(transaction.TargetPackage.InstallerPath), StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("The signed release does not match the update transaction.");
 
         var expectedTransactionDirectory = Path.Combine(transactionRoot, transaction.TransactionId.ToString("N"));
         EnsurePathsEqual(Path.GetDirectoryName(fullTransactionPath), expectedTransactionDirectory, "transaction directory");
@@ -172,10 +246,24 @@ internal sealed class UpdateWorkflow
     private static async Task RunInstallerAsync(
         string installerPath,
         string installDirectory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<Process, Task>? processStarted = null)
     {
         using var installer = Process.Start(CreateInstallerStartInfo(installerPath, installDirectory))
             ?? throw new InvalidOperationException("The update installer could not be started.");
+        if (processStarted is not null)
+        {
+            try { await processStarted(installer).ConfigureAwait(false); }
+            catch
+            {
+                if (!installer.HasExited)
+                {
+                    installer.Kill(entireProcessTree: true);
+                    await installer.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                throw;
+            }
+        }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(InstallerTimeout);
         try
@@ -187,6 +275,7 @@ internal sealed class UpdateWorkflow
             try
             {
                 installer.Kill(entireProcessTree: true);
+                await installer.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
             }
             catch
             {
@@ -280,7 +369,8 @@ internal sealed class UpdateWorkflow
 
     private async Task<bool> TryRestoreAsync(
         ClientUpdateTransaction transaction,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string journalPath)
     {
         if (transaction.RollbackPackage is null)
         {
@@ -288,6 +378,7 @@ internal sealed class UpdateWorkflow
             try
             {
                 await ClientRecoverySnapshot.RestoreAsync(transaction.InstallDirectory, transaction.RecoverySnapshotDirectory, cancellationToken).ConfigureAwait(false);
+                await new UpdateJournal(transaction.TransactionId, "rolled-back").SaveAsync(journalPath, cancellationToken);
                 _ = StartClient(transaction.ClientExecutablePath, transactionId: null);
                 await AppendDiagnosticAsync("已恢复更新前的程序快照。 Restored the pre-update application snapshot.").ConfigureAwait(false);
                 return true;
@@ -302,8 +393,11 @@ internal sealed class UpdateWorkflow
             await RunInstallerAsync(
                     transaction.RollbackPackage.InstallerPath,
                     transaction.InstallDirectory,
-                    cancellationToken)
+                    cancellationToken,
+                    process => new UpdateJournal(transaction.TransactionId, "restoring-installer", InstallerPid: process.Id,
+                        InstallerStartedUtc: process.StartTime.ToUniversalTime()).SaveAsync(journalPath, cancellationToken))
                 .ConfigureAwait(false);
+            await new UpdateJournal(transaction.TransactionId, "rolled-back").SaveAsync(journalPath, cancellationToken);
             _ = StartClient(transaction.ClientExecutablePath, transactionId: null);
             await AppendDiagnosticAsync($"已恢复客户端 {transaction.RollbackPackage.Version}。 Restored client {transaction.RollbackPackage.Version}.")
                 .ConfigureAwait(false);
@@ -421,26 +515,6 @@ internal sealed class UpdateWorkflow
         }
     }
 
-    private void CleanupInstallerCache(string installerToKeep)
-    {
-        foreach (var installer in Directory.EnumerateFiles(
-                     _updatesRoot,
-                     "InternalAssetLibrary.Client.Setup*.exe",
-                     SearchOption.AllDirectories))
-        {
-            if (!PathsEqual(installer, installerToKeep))
-            {
-                try
-                {
-                    File.Delete(installer);
-                }
-                catch
-                {
-                }
-            }
-        }
-    }
-
     private async Task AppendDiagnosticAsync(string message)
     {
         Directory.CreateDirectory(_diagnosticsRoot);
@@ -451,11 +525,18 @@ internal sealed class UpdateWorkflow
 
     public static string WriteFatalDiagnostic(Exception exception)
     {
+#if ISOLATED_TEST_DISTRIBUTION
+        using var isolatedInstall = Registry.CurrentUser.OpenSubKey(ProductRegistrySubKey);
+        var isolatedDirectory = isolatedInstall?.GetValue("InstallLocation") as string;
+        var root = isolatedDirectory is null ? Path.Combine(Path.GetTempPath(), "Yunting-R2-Updater-Diagnostics") :
+            Path.Combine(Path.GetFullPath(isolatedDirectory), "test-data", "diagnostics");
+#else
         var root = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "FengchenWD",
             "InternalAssetLibrary",
             "diagnostics");
+#endif
         Directory.CreateDirectory(root);
         var path = Path.Combine(root, "updater-fatal.log");
         try

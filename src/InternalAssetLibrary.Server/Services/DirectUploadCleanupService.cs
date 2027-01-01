@@ -8,7 +8,8 @@ internal sealed class DirectUploadCleanupService(
     IAppDataStore store,
     ObjectDeletionOutbox cleanups,
     ILibraryChangeNotifier changes,
-    ILogger<DirectUploadCleanupService> logger) : BackgroundService
+    ILogger<DirectUploadCleanupService> logger,
+    MigrationProtection protection) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -22,13 +23,14 @@ internal sealed class DirectUploadCleanupService(
 
     private async Task CleanupAsync(CancellationToken cancellationToken)
     {
+        if (!protection.BusinessTasksEnabled) return;
         try
         {
             await cleanups.RetryPendingAsync(cancellationToken);
             var now = DateTimeOffset.UtcNow;
             var expired = await store.UpdateAsync(state =>
             {
-                var sessions = state.DirectUploadSessions.Where(session => session.ExpiresAt <= now).ToArray();
+                var sessions = state.DirectUploadSessions.Where(session => session.ExpiresAt <= now && protection.AllowsAutomaticCleanup(session.ExpiresAt)).ToArray();
                 foreach (var session in sessions)
                 {
                     cleanups.EnqueueAbort(state, session);

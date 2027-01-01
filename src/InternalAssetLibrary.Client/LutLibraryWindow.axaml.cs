@@ -24,12 +24,13 @@ public sealed partial class LutLibraryWindow : Window
     private readonly AssetLibraryApiClient? _api;
     private readonly ApiCurrentUser? _currentUser;
     private readonly Guid? _initialCloudLutId;
-    private readonly Func<string, string?, Guid?, Task<TeamLutSummary>>? _queueUpload;
+    private readonly Func<string, string?, Guid?, Guid?, Task<TeamLutSummary>>? _queueUpload;
     private readonly Func<TeamLutSummary, string, Task<string>>? _queueDownload;
     private readonly CubeLutValidator _validator = new();
     private bool _isBusy;
     private bool _initialCloudSelectionApplied;
     private bool _closing;
+    private bool _showRecycled;
 
     public LutLibraryWindow()
     {
@@ -44,7 +45,7 @@ public sealed partial class LutLibraryWindow : Window
         AssetLibraryApiClient? api,
         ApiCurrentUser? currentUser,
         Guid? initialCloudLutId = null,
-        Func<string, string?, Guid?, Task<TeamLutSummary>>? queueUpload = null,
+        Func<string, string?, Guid?, Guid?, Task<TeamLutSummary>>? queueUpload = null,
         Func<TeamLutSummary, string, Task<string>>? queueDownload = null)
         : this()
     {
@@ -55,6 +56,7 @@ public sealed partial class LutLibraryWindow : Window
         _queueUpload = queueUpload;
         _queueDownload = queueDownload;
         UploadCloudButton.IsEnabled = CanUse(UploadPermission);
+        UpdateCloudActions();
         if (_api is null || _currentUser is null)
         {
             CloudDescriptionText.Text = T("登录团队账号后可查看和调用云端 LUT。");
@@ -116,7 +118,7 @@ public sealed partial class LutLibraryWindow : Window
         UpdateLocalActions();
     }
 
-    private async Task ReloadCloudAsync()
+    private async Task ReloadCloudAsync(bool? showRecycled = null)
     {
         if (_closing)
         {
@@ -126,10 +128,12 @@ public sealed partial class LutLibraryWindow : Window
         var selectedIds = (CloudLutList.SelectedItems?.OfType<CloudLutItemViewModel>() ?? [])
             .Select(item => item.Lut.Id)
             .ToHashSet();
-        ApiPage<TeamLutSummary>? page = null;
+        var recycled = showRecycled ?? _showRecycled;
+        IReadOnlyList<TeamLutSummary>? luts = null;
         if (_api is not null && _currentUser is not null)
         {
-            page = await _api.ListTeamLutsAsync(new ApiTeamLutListQuery(PageSize: 200));
+            luts = await _api.ListAllTeamLutsAsync(new ApiTeamLutListQuery(
+                State: recycled ? TeamLutState.Recycled : TeamLutState.Active));
         }
 
         if (_closing)
@@ -137,10 +141,11 @@ public sealed partial class LutLibraryWindow : Window
             return;
         }
 
+        _showRecycled = recycled;
         CloudItems.Clear();
-        if (page is not null)
+        if (luts is not null)
         {
-            foreach (var lut in page.Items)
+            foreach (var lut in luts)
             {
                 CloudItems.Add(new CloudLutItemViewModel(
                     lut,
@@ -149,7 +154,7 @@ public sealed partial class LutLibraryWindow : Window
             }
         }
 
-        var targetId = !_initialCloudSelectionApplied ? _initialCloudLutId : null;
+        var targetId = !_initialCloudSelectionApplied && !recycled ? _initialCloudLutId : null;
         var selection = CloudLutList.SelectedItems;
         selection?.Clear();
         foreach (var item in CloudItems.Where(item => selectedIds.Contains(item.Lut.Id)))
@@ -170,8 +175,25 @@ public sealed partial class LutLibraryWindow : Window
         CloudEmptyText.IsVisible = CloudItems.Count == 0;
         CloudEmptyText.Text = _api is null || _currentUser is null
             ? T("登录后显示团队云端 LUT。")
-            : T("团队云端 LUT 库为空。");
+            : recycled ? T("LUT 回收站为空。") : T("团队云端 LUT 库为空。");
         UpdateCloudActions();
+    }
+
+    private async void ShowActiveCloud_OnClick(object? sender, RoutedEventArgs args) => await ShowCloudStateAsync(false);
+
+    private async void ShowRecycledCloud_OnClick(object? sender, RoutedEventArgs args) => await ShowCloudStateAsync(true);
+
+    private async Task ShowCloudStateAsync(bool recycled)
+    {
+        if (_isBusy || _closing || _api is null || _currentUser is null) return;
+        SetBusy(true, T("正在刷新 LUT 库…"));
+        try
+        {
+            await ReloadCloudAsync(recycled);
+            SetStatus(recycled ? T("可在此恢复或永久删除有管理权限的 LUT。") : T("LUT 库已刷新。"));
+        }
+        catch (Exception error) { SetStatus(error.Message); }
+        finally { SetBusy(false); }
     }
 
     private async void RefreshAll_OnClick(object? sender, RoutedEventArgs eventArgs) =>
@@ -349,7 +371,7 @@ public sealed partial class LutLibraryWindow : Window
         SetBusy(true, T("正在上传团队 LUT…"));
         try
         {
-            if (_queueUpload is not null) await _queueUpload(path, name, null);
+            if (_queueUpload is not null) await _queueUpload(path, name, null, null);
             else await new Services.TeamLutUploadService(_api, _validator).UploadAsync(path, name);
             if (_closing)
             {
@@ -385,7 +407,7 @@ public sealed partial class LutLibraryWindow : Window
         try
         {
             var uploaded = _queueUpload is not null
-                ? await _queueUpload(selected.Entry.FullPath, selected.Entry.DisplayName, null)
+                ? await _queueUpload(selected.Entry.FullPath, selected.Entry.DisplayName, null, null)
                 : (await new Services.TeamLutUploadService(_api, _validator).UploadAsync(selected.Entry.FullPath, selected.Entry.DisplayName)).Lut;
             await ReloadCloudAsync();
             CloudLutList.SelectedItem = CloudItems.FirstOrDefault(item => item.Lut.Id == uploaded.Id);
@@ -611,6 +633,7 @@ public sealed partial class LutLibraryWindow : Window
             return;
         }
 
+        var source = selected.Lut;
         var files = await RunNativePickerAsync(
             "lut-replace-cloud",
             () => StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
@@ -656,16 +679,16 @@ public sealed partial class LutLibraryWindow : Window
         SetBusy(true, T("正在上传 LUT 新版本…"));
         try
         {
-            if (_queueUpload is not null) await _queueUpload(path, selected.Lut.Name, selected.Lut.Id);
+            if (_queueUpload is not null) await _queueUpload(path, source.Name, source.Id, source.CurrentVersionId);
             else
             {
             await using var stream = OpenRead(path);
             await _api.UploadTeamLutReplacementAsync(
-                selected.Lut.Id,
+                source.Id,
                 Path.GetFileName(path),
                 size,
                 sha256,
-                stream);
+                stream, expectedVersionId: source.CurrentVersionId);
             }
             if (_closing)
             {
@@ -710,7 +733,7 @@ public sealed partial class LutLibraryWindow : Window
         {
             await _api.RecycleTeamLutAsync(selected.Lut.Id);
             await ReloadCloudAsync();
-            StatusText.Text = T("团队 LUT 已移入回收站。");
+            StatusText.Text = T("团队 LUT 已移入回收站，可点击“LUT 回收站”恢复或永久删除。");
         }
         catch (Exception exception)
         {
@@ -720,6 +743,40 @@ public sealed partial class LutLibraryWindow : Window
         {
             SetBusy(false);
         }
+    }
+
+    private async void RestoreCloud_OnClick(object? sender, RoutedEventArgs args)
+    {
+        if (_api is null || !_showRecycled || _isBusy ||
+            SingleSelectedCloudItem() is not { CanDelete: true, Lut.State: TeamLutState.Recycled } selected) return;
+        SetBusy(true, T("正在恢复 LUT…"));
+        try
+        {
+            await _api.RestoreTeamLutAsync(selected.Lut.Id);
+            await ReloadCloudAsync();
+            SetStatus(T("LUT 已恢复，可在“团队 LUT”中查看。"));
+        }
+        catch (Exception error) { SetStatus(T("恢复未确认完成，请刷新核对：") + error.Message); }
+        finally { SetBusy(false); }
+    }
+
+    private async void PermanentlyDeleteCloud_OnClick(object? sender, RoutedEventArgs args)
+    {
+        if (_api is null || !_showRecycled || _isBusy ||
+            SingleSelectedCloudItem() is not { CanDelete: true, Lut.State: TeamLutState.Recycled } selected) return;
+        var confirmed = await new MessageDialogWindow(T("永久删除 LUT"),
+            string.Format(T("将从团队库永久删除“{0}”，不能通过客户端恢复；不会删除本地已连接的 .cube 文件。"), selected.Lut.Name),
+            T("永久删除"), T("取消")).ShowDialog<bool>(this);
+        if (!confirmed || _closing) return;
+        SetBusy(true, T("正在永久删除 LUT…"));
+        try
+        {
+            await _api.PermanentlyDeleteTeamLutAsync(selected.Lut.Id);
+            await ReloadCloudAsync();
+            SetStatus(T("LUT 已从团队库永久删除。"));
+        }
+        catch (Exception error) { SetStatus(T("永久删除未确认完成，请刷新核对，勿重复提交：") + error.Message); }
+        finally { SetBusy(false); }
     }
 
     private void LocalLutList_OnSelectionChanged(object? sender, SelectionChangedEventArgs eventArgs) =>
@@ -741,14 +798,33 @@ public sealed partial class LutLibraryWindow : Window
 
     private void UpdateCloudActions()
     {
+        CloudTitleText.Text = _showRecycled ? T("LUT 回收站") : T("团队云端 LUT");
+        CloudLutActionPanel.IsVisible = !_showRecycled;
+        CloudRecycleActionPanel.IsVisible = _showRecycled;
+        UploadCloudButton.IsVisible = !_showRecycled;
+        CloudActiveTab.Classes.Set("accent", !_showRecycled);
+        CloudActiveTab.Classes.Set("quiet", _showRecycled);
+        CloudRecycleTab.Classes.Set("accent", _showRecycled);
+        CloudRecycleTab.Classes.Set("quiet", !_showRecycled);
+        CloudActiveTab.IsEnabled = CloudRecycleTab.IsEnabled = !_isBusy && _api is not null && _currentUser is not null;
+        CloudDescriptionText.Text = _api is null || _currentUser is null
+            ? T("登录团队账号后可查看和调用云端 LUT。")
+            : _showRecycled ? T("普通成员查看自己的回收记录，管理员可查看全部；本地文件不受影响。")
+            : T("");
         var selectedItems = SelectedCloudItems();
         var selected = selectedItems.Count == 1 ? selectedItems[0] : null;
-        DownloadCloudButton.IsEnabled = selected is not null && !_isBusy;
-        DownloadSelectedCloudLutsButton.IsEnabled = selectedItems.Count > 0 && !_isBusy;
-        EditCloudButton.IsEnabled = selected?.CanEdit == true && !_isBusy;
-        ReplaceCloudButton.IsEnabled = selected?.CanEdit == true && !_isBusy;
-        RecycleCloudButton.IsEnabled = selected?.CanDelete == true && !_isBusy;
-        CloudSelectionHint.Text = selectedItems.Count switch
+        RestoreCloudButton.IsEnabled = PermanentlyDeleteCloudButton.IsEnabled =
+            _showRecycled && selected is { CanDelete: true, Lut.State: TeamLutState.Recycled } && !_isBusy;
+        DownloadCloudButton.IsEnabled = !_showRecycled && selected is not null && !_isBusy;
+        DownloadSelectedCloudLutsButton.IsEnabled = !_showRecycled && selectedItems.Count > 0 && !_isBusy;
+        EditCloudButton.IsEnabled = !_showRecycled && selected?.CanEdit == true && !_isBusy;
+        ReplaceCloudButton.IsEnabled = !_showRecycled && selected?.CanEdit == true && !_isBusy;
+        RecycleCloudButton.IsEnabled = !_showRecycled && selected?.CanDelete == true && !_isBusy;
+        CloudSelectionHint.Text = _showRecycled
+            ? selectedItems.Count > 1 ? T("请选择单个 LUT 进行恢复或永久删除。")
+                : selected is null ? string.Empty : selected.CanDelete
+                    ? T("可以恢复到团队 LUT，或确认后永久删除。") : T("当前账号没有维护此 LUT 的权限。")
+            : selectedItems.Count switch
         {
             0 => string.Empty,
             > 1 => string.Format(T("已选 {0:N0} 个 LUT，可批量下载到指定目录。"), selectedItems.Count),
@@ -984,9 +1060,11 @@ public sealed class CloudLutItemViewModel(
 
     public bool CanDelete { get; } = canDelete;
 
+    public bool IsActive => Lut.State == TeamLutState.Active;
+
     public string Name => Lut.Name;
 
-    public string OwnerLine => $"{Lut.UploadedBy.DisplayName} · {Lut.UpdatedAt.ToLocalTime():yyyy-MM-dd HH:mm}";
+    public string OwnerLine => $"{Lut.UploadedBy.DisplayName} · {(Lut.RecycledAt ?? Lut.UpdatedAt).ToLocalTime():yyyy-MM-dd HH:mm}";
 
     public string Detail => string.IsNullOrWhiteSpace(Lut.Note)
         ? Lut.OriginalFileName

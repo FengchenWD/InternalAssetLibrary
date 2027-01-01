@@ -14,9 +14,7 @@
   <Grid RowDefinitions="Auto,*,Auto,Auto" RowSpacing="14" Margin="22">
     <StackPanel Spacing="5">
       <TextBlock Text="播放器快捷键" Classes="pageTitle" />
-      <TextBlock Text="点击快捷键按钮，再按下新的组合键；输入文字时不会触发播放器快捷键。"
-                 Classes="muted"
-                 TextWrapping="Wrap" />
+      
     </StackPanel>
 
     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">

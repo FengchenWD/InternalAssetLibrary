@@ -2,12 +2,29 @@ using InternalAssetLibrary.Server.Data;
 
 namespace InternalAssetLibrary.Server.Services;
 
+internal sealed record BackupSnapshot(string State, DateTimeOffset? ChangedAt, DateTimeOffset? LastSuccess);
+
+internal sealed class BackupRunStatus
+{
+    // Only the backup worker writes. A process restart intentionally resets the observation.
+    private volatile BackupSnapshot _latest = new("unknown", null, null);
+    public BackupSnapshot Latest => _latest;
+
+    public void Record(string state)
+    {
+        var now = DateTimeOffset.UtcNow;
+        _latest = new(state, now, state == "verified" ? now : _latest.LastSuccess);
+    }
+}
+
 internal sealed class SqliteBackupService(
+    BackupRunStatus status,
     ISqliteBackupSource backupSource,
     IObjectStore objects,
     IHostEnvironment environment,
     ServerSettingsService settings,
-    ILogger<SqliteBackupService> logger) : BackgroundService
+    ILogger<SqliteBackupService> logger,
+    MigrationProtection protection) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -38,6 +55,7 @@ internal sealed class SqliteBackupService(
 
     private async Task RunBackupAsync(BackupOptions options, CancellationToken cancellationToken)
     {
+        status.Record("running");
         string? directory = null;
         var now = DateTimeOffset.UtcNow;
         try
@@ -64,6 +82,7 @@ internal sealed class SqliteBackupService(
                 throw new InvalidDataException("Uploaded SQLite backup does not match its verified local snapshot.");
             }
 
+            status.Record("verified");
             logger.LogInformation(
                 "Uploaded verified SQLite backup {ObjectKey}, revision {Revision}, SHA-256 {Sha256}.",
                 objectKey,
@@ -72,14 +91,16 @@ internal sealed class SqliteBackupService(
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            status.Record("interrupted");
         }
         catch (Exception exception)
         {
+            status.Record("failed");
             logger.LogError(exception, "SQLite backup failed.");
         }
         finally
         {
-            if (directory is not null)
+            if (directory is not null && !protection.Enabled)
             {
                 try
                 {

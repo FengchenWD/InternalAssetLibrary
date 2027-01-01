@@ -10,6 +10,7 @@ namespace InternalAssetLibrary.Client;
 public sealed partial class MainWindow
 {
     private bool _isLocalBatchMode;
+    private bool _explicitLocalBatch;
     private bool _isUpdatingLocalSelection;
     private bool _isLocalBatchOperationRunning;
     private CancellationTokenSource? _localBatchOperationCancellation;
@@ -17,6 +18,7 @@ public sealed partial class MainWindow
     private void LocalBatchMode_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
         _isLocalBatchMode = LocalBatchModeButton.IsChecked == true;
+        _explicitLocalBatch = _isLocalBatchMode && sender == LocalBatchModeButton;
         _isUpdatingLocalSelection = true;
         try
         {
@@ -38,38 +40,20 @@ public sealed partial class MainWindow
         UpdateLocalSelectionState();
     }
 
-    private void LocalAssetSelection_OnChanged(object? sender, RoutedEventArgs eventArgs)
-    {
-        if (_isUpdatingLocalSelection)
-        {
-            return;
-        }
-
-        if (sender is CheckBox
-            {
-                DataContext: AssetCardViewModel asset,
-                IsChecked: { } isChecked
-            })
-        {
-            asset.IsBatchSelected = isChecked;
-        }
-
-        UpdateLocalSelectionState();
-    }
-
     private void LocalSelectAll_OnChanged(object? sender, RoutedEventArgs eventArgs)
     {
-        if (_isUpdatingLocalSelection || LocalSelectAllCheckBox.IsChecked is not { } isChecked)
+        if (_isUpdatingLocalSelection || _isLocalBatchOperationRunning)
         {
             return;
         }
 
+        var select = !VisibleLocalAssets.All(asset => asset.IsBatchSelected);
         _isUpdatingLocalSelection = true;
         try
         {
             foreach (var asset in VisibleLocalAssets)
             {
-                asset.IsBatchSelected = isChecked;
+                asset.IsBatchSelected = select;
             }
         }
         finally
@@ -78,6 +62,7 @@ public sealed partial class MainWindow
         }
 
         UpdateLocalSelectionState();
+        SyncCheckedTarget();
     }
 
     private void UpdateLocalSelectionState()
@@ -88,8 +73,9 @@ public sealed partial class MainWindow
         }
 
         var selected = SelectedLocalBatchAssets();
-        var allAvailable = selected.Length > 0 && selected.All(IsLocalAssetAvailable);
-        var unavailableCount = selected.Count(asset => !IsLocalAssetAvailable(asset));
+        _checkedLocalCount = selected.Length;
+        var allAvailable = selected.Length > 0 && selected.All(asset => asset.IsAvailable);
+        var unavailableCount = selected.Count(asset => !asset.IsAvailable);
 
         _isUpdatingLocalSelection = true;
         try
@@ -124,6 +110,7 @@ public sealed partial class MainWindow
         BatchTagLocalAssetsButton.IsEnabled = !_isLocalBatchOperationRunning && selected.Length > 0;
         BatchRenameLocalAssetsButton.IsEnabled = !_isLocalBatchOperationRunning && allAvailable;
         BatchRecycleLocalAssetsButton.IsEnabled = !_isLocalBatchOperationRunning && allAvailable;
+        UpdateSelectionActions();
     }
 
     private AssetCardViewModel[] SelectedLocalBatchAssets() =>

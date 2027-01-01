@@ -386,7 +386,7 @@ internal static class MarkerEndpoints
     {
         var asset = state.Assets.FirstOrDefault(item => item.Id == assetId);
         if (asset is null || !ApiCommon.CanAccessCategory(current, asset.Category) ||
-            asset.State == AssetState.Recycled && !current.IsAdmin && asset.UploadedByUserId != current.Id)
+            asset.State == AssetState.Recycled && !current.IsAdmin && ApiCommon.RecycleOwner(state, asset) != current.Id)
         {
             throw NotFound("asset_not_found", "素材不存在。");
         }

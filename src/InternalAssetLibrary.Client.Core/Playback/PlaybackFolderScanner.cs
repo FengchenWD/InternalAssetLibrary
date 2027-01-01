@@ -1,4 +1,5 @@
 using InternalAssetLibrary.Client.Core.Platform;
+using InternalAssetLibrary.Client.Core.LocalAssets;
 
 namespace InternalAssetLibrary.Client.Core.Playback;
 
@@ -18,7 +19,7 @@ public static class PlaybackFolderScanner
             RecurseSubdirectories = true,
             IgnoreInaccessible = true,
             ReturnSpecialDirectories = false,
-            AttributesToSkip = FileAttributes.ReparsePoint
+            AttributesToSkip = MediaFileDiscovery.ExcludedAttributes
         };
         return Directory.EnumerateFiles(root, "*", options)
             .Where(DefaultPlayerFileAssociations.SupportsPath)

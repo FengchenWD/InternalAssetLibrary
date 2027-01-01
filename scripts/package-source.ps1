@@ -10,9 +10,9 @@ $archive = Join-Path $artifactRoot "InternalAssetLibrary-$Version-source.zip"
 if (Test-Path -LiteralPath $archive) { throw '源码包已存在，不自动覆盖。' }
 $staging = Join-Path $artifactRoot ('source-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging | Out-Null
-$allowed = @('src','tests','scripts','packaging','deployment','assets','LICENSES','docs',
+$allowed = @('src','tools','tests','scripts','packaging','deployment','assets','LICENSES','docs',
     '.gitignore','Directory.Build.props','global.json','InternalAssetLibrary.slnx',
-    'InternalAssetLibrary.Foundation.slnx','README.md','CHANGELOG.md','THIRD_PARTY_NOTICES.md')
+    'InternalAssetLibrary.Foundation.slnx','README.md','RELEASE_NOTES.md','CHANGELOG.md','THIRD_PARTY_NOTICES.md')
 $exclude = '(?i)(^|/)(bin|obj|App_Data|artifacts|\.git|node_modules|TestResults)(/|$)|(^|/)\.env$|\.(db|db-wal|db-shm|pem|pfx|log|exe|dll|zip|7z)$|^deployment/updates/(?!\.gitkeep$)'
 foreach ($item in $allowed) {
     $source = Join-Path $taskRoot $item

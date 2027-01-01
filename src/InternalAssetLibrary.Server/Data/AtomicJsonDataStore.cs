@@ -8,7 +8,13 @@ internal interface IAppDataStore
     string StorageKind { get; }
     Task InitializeAsync(CancellationToken cancellationToken = default);
     Task<TResult> ReadAsync<TResult>(Func<AppState, TResult> read, CancellationToken cancellationToken = default);
+    // Pure, synchronous projections only. Do not mutate or return state-owned objects.
+    Task<TResult> ProjectAsync<TResult>(Func<AppState, TResult> project, CancellationToken cancellationToken = default)
+        => ReadAsync(project, cancellationToken);
+
     Task<TResult> UpdateAsync<TResult>(Func<AppState, TResult> update, CancellationToken cancellationToken = default);
+    Task<TResult> ReadLockedAsync<TResult>(Func<AppState,Task<TResult>> read,CancellationToken cancellationToken=default)
+        => throw new NotSupportedException("Deletion requires an exclusive reference-check lease.");
 }
 
 internal sealed class AtomicJsonDataStore : IAppDataStore, IDisposable
@@ -127,6 +133,13 @@ internal sealed class AtomicJsonDataStore : IAppDataStore, IDisposable
         {
             _gate.Release();
         }
+    }
+
+    public async Task<TResult> ReadLockedAsync<TResult>(Func<AppState,Task<TResult>> read,CancellationToken cancellationToken=default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try{EnsureInitialized();return await read(Clone(_state!));}
+        finally{_gate.Release();}
     }
 
     private async Task PersistAsync(AppState state, CancellationToken cancellationToken)

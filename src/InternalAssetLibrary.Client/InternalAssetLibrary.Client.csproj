@@ -4,16 +4,19 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>1.2.0</Version>
-    <AssemblyTitle>云汀素材管理工具</AssemblyTitle>
-    <Product>云汀素材管理工具</Product>
+    <Version>3.0.0</Version>
+    <FileVersion>3.0.0.9</FileVersion>
+    <AssemblyTitle>汀五素材管理器</AssemblyTitle>
+    <Product>汀五素材管理器</Product>
     <Description>团队本地与云端素材管理客户端</Description>
     <Company>风尘WD(FengchenWD)</Company>
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationIcon>Assets\internal-asset-library.ico</ApplicationIcon>
+    <ApplicationIcon>Assets\internal-asset-library-rounded.ico</ApplicationIcon>
     <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
   </PropertyGroup>
+
+  <PropertyGroup Condition="'$(TestDistribution)' == 'true'"><DefineConstants>$(DefineConstants);ISOLATED_TEST_DISTRIBUTION</DefineConstants></PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\InternalAssetLibrary.Client.Core\InternalAssetLibrary.Client.Core.csproj" />
@@ -32,4 +35,5 @@
     <PackageReference Include="Tmds.DBus.Protocol" Version="0.21.3" />
     <PackageReference Include="Avalonia.Diagnostics" Version="11.3.7" Condition="'$(Configuration)' == 'Debug'" />
   </ItemGroup>
+  <Import Project="../../tools/AvaloniaInputPaneBackport/AvaloniaInputPaneBackport.targets" />
 </Project>

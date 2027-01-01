@@ -62,14 +62,46 @@ public sealed class AssetCardViewModel : INotifyPropertyChanged, IDisposable
 
     public string AddedLabel { get; }
 
+    public string DateLabel => AddedLabel[..10];
+
     public LocalAssetAvailability Availability { get; }
 
-    public string StatusLabel => UiLocalization.Text(Availability switch
+    public string PreviewKey => $"local:{Id:N}";
+    public string PreviewRevision { get; private init; } = "";
+    public string StatusLabel => UiLocalization.Text(AssetPreviewStatus.Label(PreviewKey, PreviewRevision, Availability switch
     {
         LocalAssetAvailability.Available => "可用",
         LocalAssetAvailability.OfflineStorage => "磁盘离线",
         _ => "暂不可用"
-    });
+    }));
+
+    public bool IsShortAudio => _duration is { TotalSeconds: <= 15 };
+    public bool IsAudio => MediaType == LocalMediaType.Audio;
+    public string PrimaryMetric => HasDuration ? DurationLabel : IsTimedMedia ? "--:--" : SizeLabel;
+    private string _dimensions = "";
+    public bool HasDimensions => _dimensions.Length != 0;
+    public void SetDimensions(int width, int height)
+    {
+        if (width <= 0 || height <= 0) return;
+        _dimensions = $"  ·  {width}×{height}";
+        OnPropertyChanged(nameof(Caption));
+    }
+
+    public string Caption => Extension + _dimensions + (IsTimedMedia ? "  ·  " + SizeLabel : "") +
+        (Tags.Count > 0 ? "  ·  " + TagsLabel : "");
+    public string FullInfo => Name + "\n" + FolderPath + "\n" + SizeLabel + " · " + StatusLabel;
+    public string Alert => IsAvailable ? AssetPreviewStatus.Label(PreviewKey, PreviewRevision, "") : StatusLabel;
+    public bool HasAlert => Alert.Length > 0;
+    internal void RefreshPreviewStatus()
+    {
+        foreach (var name in new[] { nameof(StatusLabel), nameof(Alert), nameof(HasAlert), nameof(FullInfo) })
+            OnPropertyChanged(name);
+    }
+
+    public int NameSpan => IsAudio ? 1 : 2;
+    public double WaveDuration => _duration?.TotalSeconds ?? 0;
+
+    public string FolderPath { get; private init; } = "";
 
     public string FullPath { get; }
 
@@ -78,6 +110,8 @@ public sealed class AssetCardViewModel : INotifyPropertyChanged, IDisposable
     public IReadOnlyList<string> Tags { get; }
 
     public Bitmap? Thumbnail => _thumbnail;
+
+    internal string? ThumbnailCachePath { get; private set; }
 
     public bool HasThumbnail => _thumbnail is not null;
 
@@ -90,6 +124,8 @@ public sealed class AssetCardViewModel : INotifyPropertyChanged, IDisposable
         : Stretch.UniformToFill;
 
     public string DurationLabel => FormatDuration(_duration);
+
+    public bool HasDuration => _duration is not null;
 
     public bool IsBatchSelected
     {
@@ -135,10 +171,11 @@ public sealed class AssetCardViewModel : INotifyPropertyChanged, IDisposable
 
             _isBatchMode = value;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(IsHighlighted));
         }
     }
 
-    public bool IsHighlighted => IsBatchSelected || IsDetailSelected;
+    public bool IsHighlighted => IsBatchMode ? IsBatchSelected : IsDetailSelected;
 
     public double CardWidth
     {
@@ -159,21 +196,23 @@ public sealed class AssetCardViewModel : INotifyPropertyChanged, IDisposable
         ? "?"
         : Name[..1].ToUpperInvariant();
 
+    public string CardSecondaryLabel => DateLabel + (Tags.Count > 0 ? " · " + TagsLabel : "");
+
     public string TagsLabel => Tags.Count == 0
         ? UiLocalization.Text("未添加标签")
         : string.Join("  ·  ", Tags);
 
-    public void SetThumbnail(Bitmap thumbnail)
+    public void SetThumbnail(Bitmap? thumbnail, string? cachePath = null)
     {
-        ArgumentNullException.ThrowIfNull(thumbnail);
         if (_disposed)
         {
-            thumbnail.Dispose();
+            thumbnail?.Dispose();
             return;
         }
 
         var previous = _thumbnail;
         _thumbnail = thumbnail;
+        ThumbnailCachePath = cachePath;
         OnPropertyChanged(nameof(Thumbnail));
         OnPropertyChanged(nameof(HasThumbnail));
         OnPropertyChanged(nameof(ShowPlaceholder));
@@ -189,10 +228,13 @@ public sealed class AssetCardViewModel : INotifyPropertyChanged, IDisposable
         }
 
         _duration = normalized;
+        OnPropertyChanged(nameof(WaveDuration));
         OnPropertyChanged(nameof(DurationLabel));
+        OnPropertyChanged(nameof(HasDuration));
+        OnPropertyChanged(nameof(PrimaryMetric));
     }
 
-    public static AssetCardViewModel FromLocalAsset(LocalAsset asset) => new(
+    public static AssetCardViewModel FromLocalAsset(LocalAsset asset, string? indexedRootName = null) => new(
         asset.Id,
         Path.GetFileNameWithoutExtension(asset.FileName),
         asset.Extension.TrimStart('.').ToUpperInvariant(),
@@ -202,7 +244,14 @@ public sealed class AssetCardViewModel : INotifyPropertyChanged, IDisposable
         asset.Availability,
         asset.FullPath,
         asset.IsAvailable,
-        asset.Tags);
+        asset.Tags)
+    {
+        PreviewRevision = AssetPreviewStatus.Revision(asset),
+        FolderPath = string.Join(" / ", new[] { indexedRootName, Path.GetDirectoryName(asset.RelativePath)?.Replace('\\', '/') }
+            .Where(value => !string.IsNullOrWhiteSpace(value))) is { Length: > 0 } path
+            ? path
+            : Path.GetDirectoryName(asset.FullPath) ?? ""
+    };
 
     private static string FormatSize(long bytes)
     {
@@ -239,6 +288,7 @@ public sealed class AssetCardViewModel : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(TypeLabel));
         OnPropertyChanged(nameof(StatusLabel));
         OnPropertyChanged(nameof(TagsLabel));
+        OnPropertyChanged(nameof(CardSecondaryLabel));
     }
 
     public void Dispose()

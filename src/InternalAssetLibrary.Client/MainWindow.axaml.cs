@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
@@ -35,8 +36,6 @@ namespace InternalAssetLibrary.Client;
 
 public sealed partial class MainWindow : Window
 {
-    private const double NavigationSidebarBreakpoint = 1_180;
-    private const double LocalFolderSidebarBreakpoint = 1_280;
     private static readonly TimeSpan ShutdownStepTimeout = TimeSpan.FromSeconds(3);
     private static readonly StringComparer LocalPathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
@@ -46,10 +45,10 @@ public sealed partial class MainWindow : Window
     private readonly JsonClientSettingsStore _settingsStore = new(AppPaths.SettingsFile);
     private readonly LocalMarkerService _localMarkerService = new(AppPaths.LocalMarkersFile);
     private readonly PreviewPlaybackSession _previewSession = new();
-    private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromMinutes(30) };
+    private readonly HttpClient _httpClient = LocalTestProfile.CreateHttpClient();
     private readonly StaticAccessTokenProvider _tokenProvider = new();
-    private readonly ISessionTokenStore _tokenStore = SessionTokenStoreFactory.CreateDefault();
-    private readonly IRememberedLoginPasswordStore _rememberedPasswordStore = new RememberedLoginPasswordStore();
+    private readonly ISessionTokenStore _tokenStore = LocalTestProfile.CreateTokenStore();
+    private readonly IRememberedLoginPasswordStore _rememberedPasswordStore = LocalTestProfile.CreatePasswordStore();
     private readonly JsonPersistentDownloadRegistry _downloadRegistry = new(AppPaths.DownloadRegistryFile);
     private readonly JsonDirectUploadResumeStore _directUploadResumeStore = new(AppPaths.DirectUploadResumeFile);
     private readonly PersistentDownloadPathMapper _downloadPathMapper = new();
@@ -57,9 +56,11 @@ public sealed partial class MainWindow : Window
     private readonly SemaphoreSlim _cloudUploadTransferGate = new(1, 1);
     private readonly SemaphoreSlim _cloudAssetOpenGate = new(1, 1);
     private readonly SemaphoreSlim _localDropOperationGate = new(1, 1);
-    private readonly ConcurrentDictionary<string, TimeSpan> _localDurationCache =
+    private readonly ConcurrentDictionary<string, (TimeSpan? Duration, int Width, int Height)> _localMediaCache =
         new(LocalPathComparer);
     private readonly LocalAssetIndexService _indexService;
+    private readonly CancellationTokenSource _localIndexLifetime = new();
+    private readonly HashSet<Task> _localIndexTasks = [];
     private readonly DispatcherTimer _localStorageMonitorTimer;
     private TrayService? _trayService;
     private LocalAssetCatalog _catalog = LocalAssetCatalog.Empty;
@@ -109,6 +110,7 @@ public sealed partial class MainWindow : Window
     private ApiAsset[]? _activeCloudDragAssets;
     private LocalAsset[]? _activeLocalDragAssets;
     private bool _isLoading = true;
+    private bool _initialStartupHandled;
     private int _localThumbnailGeneration;
     private int _cloudThumbnailGeneration;
     private int _localHoverPreviewGeneration;
@@ -116,7 +118,6 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? _localThumbnailCancellation;
     private CancellationTokenSource? _cloudThumbnailCancellation;
     private CancellationTokenSource? _localHoverPreviewCancellation;
-    private string? _hoverDetailSelectionKey;
     private CancellationTokenSource? _cloudRefreshCancellation;
     private CancellationTokenSource? _usersRefreshCancellation;
     private CancellationTokenSource? _recycleBinRefreshCancellation;
@@ -127,12 +128,8 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? _detailArtworkCancellation;
     private int _detailArtworkGeneration;
     private CancellationTokenSource? _themeTransitionCancellation;
-    private CancellationTokenSource? _sharedUploadDragLeaveCancellation;
-    private bool _isSidebarExpanded = true;
-    private bool _isDetailSidebarExpanded = true;
-    private double _expandedLocalFolderWidth = 232;
-    private double _expandedDetailWidth = 320;
-    private bool _isNavigationSidebarNarrow;
+    private bool _isDetailSidebarExpanded;
+
     private string _activePage = "local";
     private Guid? _selectedLocalFolderId;
     private string? _selectedLocalRelativeDirectoryPath;
@@ -153,9 +150,6 @@ public sealed partial class MainWindow : Window
     private bool _isApplyingCloseBehaviorSettings;
     private bool _profileOpenedFromUsers;
     private bool _localFiltersExpanded;
-    private bool _cloudFiltersExpanded;
-    private bool _filterLayoutInitialized;
-    private bool _lastWindowWasMaximized;
     private LocalFolderNodeViewModel? _pendingLocalFolderRemoval;
 
     public MainWindow()
@@ -167,27 +161,30 @@ public sealed partial class MainWindow : Window
         };
         _localStorageMonitorTimer.Tick += LocalStorageMonitor_OnTick;
         InitializeComponent();
+        WindowPlacement.Attach(this, "main");
         DataContext = this;
+        Title = "汀五素材管理器";
+        VisibleCloudAssets.CollectionChanged += (_, _) => CloudCardsChanged();
+        InitializeDetailWindow();
         if (Application.Current?.PlatformSettings is { } platformSettings)
         {
             platformSettings.ColorValuesChanged += PlatformSettings_OnColorValuesChanged;
         }
         EditorWorkspace.Configure(_localMarkerService, () => _catalog);
-        AdminWorkspace.Configure(() => _api, () => _serverOrigin, NavigateFromAdmin);
+        AddHandler(KeyDownEvent, MainWindow_OnKeyDown, RoutingStrategies.Tunnel);
         UiLocalization.Register(this, static window => window.RefreshMainWindowLocalization());
         UiLocalization.Apply(this, UiLanguage.ChineseSimplified);
+        if (_detailWindow is not null) UiLocalization.Apply(_detailWindow, UiLanguage.ChineseSimplified);
         AuthorNameText.Text = string.Concat((char)0x98CE, (char)0x5C18, "WD");
         InitializeTray();
         InitializePlaybackUi();
         InitializeRealtimeUi();
-        LocalAssetScroll.SizeChanged += (_, _) => ScheduleAdaptiveAssetCardWidthUpdate();
-        CloudAssetScroll.SizeChanged += (_, _) => ScheduleAdaptiveAssetCardWidthUpdate();
-        CloudContentsGrid.SizeChanged += (_, _) => ApplyCloudFolderHeight();
-        CloudFolderHeightSplitter.AddHandler(InputElement.PointerReleasedEvent,
-            CloudFolderHeight_OnReleased, RoutingStrategies.Bubble, handledEventsToo: true);
-        UiLocalization.SetText(ClientVersionText, "版本 {0}", GetClientVersion());
-        SetSidebarExpanded(true);
-        SetFilterPanelsExpanded(WindowState == WindowState.Maximized);
+        InitializeBrowserViews();
+        LocalPage.SizeChanged += (_, _) => UpdateAssetFilterLayout();
+        SharedPage.SizeChanged += (_, _) => UpdateAssetFilterLayout();
+        ClientVersionText.Text = $"v{GetClientVersion()}";
+        SetFilterPanelsExpanded(false);
+        UpdateDetailSidebarLayout(showDetail: true);
         Opened += OnOpened;
         Closing += OnClosing;
         SizeChanged += MainWindow_OnSizeChanged;
@@ -247,28 +244,28 @@ public sealed partial class MainWindow : Window
     }
 
     private void UpdateTrayLocalization() => _trayService?.UpdateText(
-        UiLocalization.Text("云汀素材管理工具"),
+        UiLocalization.Text("汀五素材管理器"),
         UiLocalization.Text("显示主窗口"),
         UiLocalization.Text("关闭软件"));
 
-    public ObservableCollection<AssetCardViewModel> VisibleLocalAssets { get; } = [];
+    public AssetCardCollection<AssetCardViewModel> VisibleLocalAssets { get; } = [];
 
     public ObservableCollection<LocalFolderNodeViewModel> LocalFolderNodes { get; } = [];
 
     public ObservableCollection<LocalFolderNodeViewModel> CompactLocalFolderNodes { get; } = [];
 
-    public ObservableCollection<CloudAssetCardViewModel> VisibleCloudAssets { get; } = [];
+    public AssetCardCollection<CloudAssetCardViewModel> VisibleCloudAssets { get; } = [];
 
     public ObservableCollection<UserCardViewModel> VisibleUsers { get; } = [];
 
     public ObservableCollection<TransferItemViewModel> TransferItems { get; } = [];
 
-    public ObservableCollection<CloudTagFilterItemViewModel> CloudTagFilters { get; } =
+    public AssetCardCollection<CloudTagFilterItemViewModel> CloudTagFilters { get; } =
     [
         new("全部标签", isAll: true, isSelected: true)
     ];
 
-    public ObservableCollection<CloudTagFilterItemViewModel> LocalTagFilters { get; } =
+    public AssetCardCollection<CloudTagFilterItemViewModel> LocalTagFilters { get; } =
     [
         new("全部标签", isAll: true, isSelected: true)
     ];
@@ -291,9 +288,14 @@ public sealed partial class MainWindow : Window
 
     private async void OnOpened(object? sender, EventArgs eventArgs)
     {
+        // Show after tray hiding raises Opened again. Never recreate services or reload editing state.
+        if (_initialStartupHandled) return;
+        _initialStartupHandled = true;
         try
         {
+            await LocalTestProfile.PrepareAsync();
             _settings = await _settingsStore.LoadAsync();
+            TileSizeSlider.Value = Math.Clamp(_settings.BrowserTileSize, 136, 300);
             _catalog = await _indexService.GetCatalogAsync();
             ApplySettingsToControls();
             ApplyTheme(_settings.Theme);
@@ -310,6 +312,7 @@ public sealed partial class MainWindow : Window
             _isLoading = false;
         }
 
+        InitializeUnifiedShortcuts();
         try
         {
             await InitializePlaybackAfterSettingsAsync();
@@ -347,10 +350,12 @@ public sealed partial class MainWindow : Window
         {
             await CheckForUpdatesAsync(showUpToDateMessage: false);
         }
+        await ObserveIsolatedBrowserPreviewAsync();
     }
 
     private async void OnClosing(object? sender, WindowClosingEventArgs eventArgs)
     {
+        WindowLifecycleDiagnostics.Event("main.close-request",this,new{Reason=eventArgs.CloseReason.ToString(),_closeDecisionInProgress,_shutdownStarted,_exitRequested});
         if (_shutdownCompleted)
         {
             return;
@@ -414,6 +419,7 @@ public sealed partial class MainWindow : Window
 
             if (decision == CloseRequestDecision.MinimizeToTray)
             {
+                WindowLifecycleDiagnostics.Event("main.close-to-tray",this);
                 _exitRequested = false;
                 if (_trayService is not null)
                 {
@@ -447,12 +453,26 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        CancelEditingWorkflow();
+        var shutdownTrace=WindowLifecycleDiagnostics.Phase("shutdown.total");
+        WindowLifecycleDiagnostics.CaptureNative("shutdown-start");
         _shutdownStarted = true;
+        _localIndexLifetime.Cancel();
+        using (WindowLifecycleDiagnostics.Phase("shutdown.local-index"))
+        {
+            try { await Task.WhenAll(_localIndexTasks.ToArray()); }
+            catch (OperationCanceledException) { }
+            catch (Exception exception) { ClientDiagnostics.WriteException("shutdown-local-index", exception, false); }
+        }
+        using(WindowLifecycleDiagnostics.Phase("shutdown.search"))
+            if (_assetSearchWindow is { } search) await search.CloseWorkspaceAsync();
+        using(WindowLifecycleDiagnostics.Phase("shutdown.hotkeys"))DisposeUnifiedShortcuts();
+        _detailWindow?.Hide();
         ResetPendingDragGesture();
         _localBatchOperationCancellation?.Cancel();
         try
         {
-            await StopTransfersAsync();
+            using(WindowLifecycleDiagnostics.Phase("shutdown.transfers"))await StopTransfersAsync();
             if (Application.Current?.PlatformSettings is { } platformSettings)
             {
                 platformSettings.ColorValuesChanged -= PlatformSettings_OnColorValuesChanged;
@@ -478,6 +498,10 @@ public sealed partial class MainWindow : Window
                 CompleteShutdownStepAsync(playbackShutdown, "playback"),
                 CompleteShutdownStepAsync(editorShutdown, "editor"),
                 CompleteShutdownStepAsync(settingsSave, "settings"));
+
+            // A soft timeout diagnoses slow teardown, but must not destroy an HWND still used by mpv.
+            using(WindowLifecycleDiagnostics.Phase("shutdown.media-drain"))await Task.WhenAll(playbackShutdown,editorShutdown);
+            using(WindowLifecycleDiagnostics.Phase("shutdown.parked-host"))DetailVideoHost.ReleaseParkedHost();
 
             _indexService.Dispose();
             _localMarkerService.Dispose();
@@ -519,12 +543,15 @@ public sealed partial class MainWindow : Window
             }
 
             _shutdownCompleted = true;
+            shutdownTrace.Dispose();
+            await WindowLifecycleDiagnostics.FlushAsync();
             Dispatcher.UIThread.Post(() => Close());
         }
     }
 
     private static async Task CompleteShutdownStepAsync(Task task, string operation)
     {
+        using var trace=WindowLifecycleDiagnostics.Phase("shutdown."+operation);
         try
         {
             await task.WaitAsync(ShutdownStepTimeout);
@@ -567,57 +594,24 @@ public sealed partial class MainWindow : Window
         NavigateTo(page);
     }
 
-    private void SidebarToggle_OnClick(object? sender, RoutedEventArgs eventArgs)
-    {
-        SetSidebarExpanded(!_isSidebarExpanded);
-    }
-
-    private void SetSidebarExpanded(bool expanded)
-    {
-        _isSidebarExpanded = expanded;
-        NavigationSidebar.Width = expanded ? 216 : 64;
-        SidebarToggleButton.Classes.Set("collapsed", !expanded);
-        SidebarToggleGlyph.Text = expanded ? "‹" : "›";
-        UiLocalization.SetText(SidebarToggleLabel, expanded ? "收起侧栏" : "展开侧栏");
-        ToolTip.SetTip(
-            SidebarToggleButton,
-            UiLocalization.Text(expanded ? "收起侧栏" : "展开侧栏"));
-    }
-
     private void MainWindow_OnSizeChanged(object? sender, SizeChangedEventArgs eventArgs)
     {
-        var isMaximized = WindowState == WindowState.Maximized;
-        if (!_filterLayoutInitialized || isMaximized != _lastWindowWasMaximized)
-        {
-            SetFilterPanelsExpanded(isMaximized);
-        }
-
-        var isNarrow = Bounds.Width < NavigationSidebarBreakpoint;
-        if (isNarrow != _isNavigationSidebarNarrow)
-        {
-            _isNavigationSidebarNarrow = isNarrow;
-            SetSidebarExpanded(!isNarrow);
-        }
-
-        UpdateLocalFolderSidebarLayout();
+        UpdateToolbarLayout();
+        UpdateAssetFilterLayout();
+        UpdateDetailSidebarLayout(_activePage is "local" or "shared");
         ScheduleAdaptiveAssetCardWidthUpdate();
     }
 
     private void SetFilterPanelsExpanded(bool expanded)
     {
         _localFiltersExpanded = expanded;
-        _cloudFiltersExpanded = expanded;
-        _lastWindowWasMaximized = WindowState == WindowState.Maximized;
-        _filterLayoutInitialized = true;
         LocalFilterToggleButton.IsChecked = expanded;
-        CloudFilterToggleButton.IsChecked = expanded;
         UiLocalization.SetContent(LocalFilterToggleButton, expanded ? "收起筛选" : "展开筛选");
-        UiLocalization.SetContent(CloudFilterToggleButton, expanded ? "收起筛选" : "展开筛选");
-        LocalCategoryFilterPanel.IsVisible = expanded;
-        LocalSearchBox.IsVisible = expanded;
+        LocalCategoryFilterPanel.IsVisible = true;
+        LocalSearchBox.IsVisible = true;
         LocalTagFilterPanel.IsVisible = expanded;
         LocalDateFilterPanel.IsVisible = expanded;
-        CloudCategoryFilterPanel.IsVisible = expanded;
+        CloudCategoryFilterPanel.IsVisible = true;
         ApplyCloudAssetDisplayMode();
     }
 
@@ -625,18 +619,10 @@ public sealed partial class MainWindow : Window
     {
         _localFiltersExpanded = LocalFilterToggleButton.IsChecked == true;
         UiLocalization.SetContent(LocalFilterToggleButton, _localFiltersExpanded ? "收起筛选" : "展开筛选");
-        LocalCategoryFilterPanel.IsVisible = _localFiltersExpanded;
-        LocalSearchBox.IsVisible = _localFiltersExpanded;
+        LocalCategoryFilterPanel.IsVisible = true;
+        LocalSearchBox.IsVisible = true;
         LocalTagFilterPanel.IsVisible = _localFiltersExpanded;
         LocalDateFilterPanel.IsVisible = _localFiltersExpanded;
-    }
-
-    private void CloudFilterToggle_OnClick(object? sender, RoutedEventArgs eventArgs)
-    {
-        _cloudFiltersExpanded = CloudFilterToggleButton.IsChecked == true;
-        UiLocalization.SetContent(CloudFilterToggleButton, _cloudFiltersExpanded ? "收起筛选" : "展开筛选");
-        CloudCategoryFilterPanel.IsVisible = _cloudFiltersExpanded;
-        ApplyCloudAssetDisplayMode();
     }
 
     private ColumnDefinition LocalFolderColumn => MainContentGrid.ColumnDefinitions[1];
@@ -647,36 +633,13 @@ public sealed partial class MainWindow : Window
 
     private ColumnDefinition DetailColumn => MainContentGrid.ColumnDefinitions[5];
 
-    private async void LocalFolderSidebarToggle_OnClick(object? sender, RoutedEventArgs eventArgs)
-    {
-        _settings = _settings with
-        {
-            LocalFolderSidebarExpanded = !_settings.LocalFolderSidebarExpanded
-        };
-        UpdateLocalFolderSidebarLayout();
-        if (!_isLoading)
-        {
-            try
-            {
-                await SaveSettingsAsync();
-            }
-            catch (Exception exception)
-            {
-                UiLocalization.SetText(LocalSummaryText, "文件夹栏设置保存失败：{0}", exception.Message);
-            }
-        }
-    }
+    private const double MinimumFolderWidth = 156;
+    private const double MaximumFolderWidth = 420;
 
     private void UpdateLocalFolderSidebarLayout()
     {
         var isLocalPage = _activePage == "local";
         var isCloudPage = _activePage == "shared";
-        if ((LocalFolderSidebar.IsVisible || CloudFolderSidebar.IsVisible) &&
-            LocalFolderColumn.ActualWidth >= 180)
-        {
-            _expandedLocalFolderWidth = Math.Clamp(LocalFolderColumn.ActualWidth, 180, 420);
-        }
-
         LocalFolderSidebar.IsVisible = isLocalPage;
         CloudFolderSidebar.IsVisible = isCloudPage;
         if (!isLocalPage && !isCloudPage)
@@ -689,75 +652,48 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var isNarrow = Bounds.Width < LocalFolderSidebarBreakpoint;
-        var expanded = _settings.LocalFolderSidebarExpanded && !isNarrow;
-        LocalFolderColumn.MinWidth = expanded ? 180 : 64;
-        LocalFolderColumn.MaxWidth = expanded ? 420 : 64;
-        LocalFolderColumn.Width = new GridLength(expanded ? _expandedLocalFolderWidth : 64);
-        LocalFolderSplitterColumn.Width = new GridLength(expanded ? 10 : 0);
-        LocalFolderSplitter.IsVisible = expanded;
-        LocalFolderTree.IsVisible = expanded;
-        // 隐藏整个滚动容器；空 ScrollViewer 仍参与命中，会挡住下方的紧凑图标。
-        ExpandedLocalFolderContent.IsVisible = expanded;
-        LocalFolderSidebar.Padding = new Thickness(expanded ? 8 : 0);
-        CompactLocalFolderList.IsVisible = !expanded;
-        LocalFolderDropTarget.IsVisible = expanded;
-        LocalFileImportDropTarget.IsVisible = expanded;
-        ExpandedCloudFolderContent.IsVisible = expanded;
-        CompactCloudFolderList.IsVisible = !expanded;
-        LocalFolderSidebarToggleButton.Classes.Set("collapsed", !expanded);
-        CloudFolderSidebarToggleButton.Classes.Set("collapsed", !expanded);
-        LocalFolderSidebarToggleGlyph.Text = expanded ? "‹" : "›";
-        CloudFolderSidebarToggleGlyph.Text = expanded ? "‹" : "›";
-        var toggleTip = UiLocalization.Text(
-            expanded
-                ? "收起文件夹栏"
-                : isNarrow && _settings.LocalFolderSidebarExpanded
-                    ? "窗口变宽后自动展开文件夹栏"
-                    : "展开文件夹栏");
-        ToolTip.SetTip(LocalFolderSidebarToggleButton, toggleTip);
-        ToolTip.SetTip(CloudFolderSidebarToggleButton, toggleTip);
+        // 窗口放大只放宽手动拖动的上限，侧栏保持上次收窄后的宽度。
+        var windowWidth = Bounds.Width > 0 ? Bounds.Width : Width;
+        var room = IsCompactWindow ? 0 : Math.Clamp((windowWidth - CompactWindowWidth) / (1380 - CompactWindowWidth), 0, 1);
+        var maximum = MinimumFolderWidth + Math.Round((MaximumFolderWidth - MinimumFolderWidth) * room);
+        LocalFolderColumn.MinWidth = MinimumFolderWidth;
+        LocalFolderColumn.MaxWidth = maximum;
+        if (!_resizingFolders)
+        {
+            var preferred = _settings.BrowserFolderWidth ?? 212;
+            var width = Math.Clamp(preferred, MinimumFolderWidth, maximum);
+            LocalFolderColumn.Width = new GridLength(width);
+            // 随正常设置保存或退出写入，避免缩放过程中频繁写盘。
+            if (width < preferred && Bounds.Width > 0 && Bounds.Height > 0)
+                _settings = _settings with { BrowserFolderWidth = width };
+        }
+        LocalFolderSidebar.Margin = CloudFolderSidebar.Margin = IsCompactWindow ? new Thickness(4, 4, 0, 4) : new Thickness(10, 5, 0, 6);
+        LocalFolderSidebarHeader.Height = CloudFolderSidebarHeader.Height = IsCompactWindow ? 30 : 36;
+        var canResize = maximum > MinimumFolderWidth;
+        LocalFolderSplitterColumn.Width = new GridLength(canResize ? 10 : 0);
+        LocalFolderSplitter.IsVisible = canResize;
+
     }
 
     private void DetailSidebarToggle_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
-        if (_isDetailSidebarExpanded && DetailColumn.ActualWidth >= 260)
-        {
-            _expandedDetailWidth = Math.Clamp(DetailColumn.ActualWidth, 260, 520);
-        }
-
+        if (sender == CloudDetailExpandButton) CloudActionsMenu.Flyout?.Hide();
+        if (!_isDetailSidebarExpanded && !TrySelectSingleDetailAsset()) return;
         _isDetailSidebarExpanded = !_isDetailSidebarExpanded;
         UpdateDetailSidebarLayout(_activePage is "local" or "shared");
     }
 
     private void UpdateDetailSidebarLayout(bool showDetail)
     {
-        if (DetailSidebar.IsVisible && _isDetailSidebarExpanded && DetailColumn.ActualWidth >= 260)
-        {
-            _expandedDetailWidth = Math.Clamp(DetailColumn.ActualWidth, 260, 520);
-        }
-
-        var expanded = showDetail && _isDetailSidebarExpanded;
-        DetailExpandButton.IsVisible = showDetail && !expanded;
-        DetailExpandedContent.IsVisible = expanded;
-        DetailSidebar.IsVisible = expanded;
-        DetailSidebar.IsHitTestVisible = expanded;
-        DetailSidebar.Opacity = expanded ? 1 : 0;
-        if (!expanded)
-        {
-            DetailSplitter.IsVisible = false;
-            DetailColumn.MinWidth = 0;
-            DetailColumn.MaxWidth = 0;
-            DetailColumn.Width = new GridLength(0);
-            DetailSplitterColumn.Width = new GridLength(0);
-            return;
-        }
-
-        DetailColumn.MinWidth = 260;
-        DetailColumn.MaxWidth = 520;
-        DetailColumn.Width = new GridLength(_expandedDetailWidth);
-        DetailSplitterColumn.Width = new GridLength(10);
-        DetailSplitter.IsVisible = true;
+        DetailColumn.MinWidth = DetailColumn.MaxWidth = 0;
+        DetailColumn.Width = DetailSplitterColumn.Width = new GridLength(0);
+        DetailSplitter.IsVisible = false;
+        UpdateSelectionActions();
+        UpdateLocalFolderSidebarLayout();
+        if (showDetail && _isDetailSidebarExpanded && CurrentDetailSelectionCount() == 1)
+            ShowDetailWindow();
+        else
+            _detailWindow?.Hide();
     }
 
     private void CurrentUserAvatar_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -768,8 +704,15 @@ public sealed partial class MainWindow : Window
 
     private void NavigateTo(string page)
     {
+        if (page == "admin") { OpenWebAdmin_OnClick(null, new RoutedEventArgs()); return; }
+        if (_editorWorkflowCancellation is not null && page != "editor")
+        {
+            ShowTransientNotification("请先确认当前编辑，或取消剩余任务。");
+            return;
+        }
+
         ResetPendingDragGesture();
-        DiscardHoverDetailSelection();
+        CancelPendingHover();
         if (page == _activePage)
         {
             if (page == "profile" && _currentUser is not null && !_profileOpenedFromUsers)
@@ -811,27 +754,29 @@ public sealed partial class MainWindow : Window
             EditorWorkspace.PauseWhenHidden();
         }
 
-        if (page != "local")
+        if (page != _activePage)
         {
             CloseLocalImagePreview();
         }
 
+        CloseToolbarFlyouts();
         _activePage = page;
         LocalPage.IsVisible = page == "local";
         SharedPage.IsVisible = page == "shared";
         PlayerPage.IsVisible = page == "player";
+        MediaModeToolbar.IsVisible = page is "player" or "editor";
+        PlaybackModeButton.Classes.Set("selected", page == "player");
+        EditorNav.Classes.Set("selected", page == "editor");
+        UpdateBrowserPlaybackBar();
         EditorPage.IsVisible = page == "editor";
+        TransferRecyclePage.IsVisible = page is "transfers" or "recycle";
         TransfersPage.IsVisible = page == "transfers";
         UsersPage.IsVisible = page == "users";
         ProfilePage.IsVisible = page == "profile";
         RecycleBinPage.IsVisible = page == "recycle";
-        AdminWorkspace.IsVisible = page == "admin";
         SettingsPage.IsVisible = page == "settings";
         UpdateLocalFolderSidebarLayout();
-        if (page == "local" && VisibleLocalAssets.Count > 0)
-        {
-            StartLocalThumbnailLoading();
-        }
+        ScheduleAdaptiveAssetCardWidthUpdate();
 
         var showDetail = page is "local" or "shared";
         UpdateDetailSidebarLayout(showDetail);
@@ -842,12 +787,13 @@ public sealed partial class MainWindow : Window
         foreach (var button in new[]
                  {
                      LocalNav, SharedNav, PlayerNav, EditorNav, TransfersNav, UsersNav,
-                     ProfileNav, RecycleBinNav, AdminNav, SettingsNav
+                     ProfileNav, RecycleBinNav, WebAdminNav, SettingsNav
                  })
         {
             button.Classes.Set("selected", Equals(button.Tag, selectedNavigationPage));
         }
 
+        UpdateToolbarSelection();
         if (_currentUser is not null)
         {
             if (page == "shared")
@@ -857,10 +803,6 @@ public sealed partial class MainWindow : Window
             else if (page == "users")
             {
                 ObserveNavigationTask(RefreshUsersAsync(), "refresh-users");
-            }
-            else if (page == "admin")
-            {
-                ObserveNavigationTask(AdminWorkspace.RefreshAsync(), "refresh-admin");
             }
             else if (page == "profile")
             {
@@ -875,28 +817,10 @@ public sealed partial class MainWindow : Window
 
     private async void OpenEditor_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
-        var assets = _isLocalBatchMode && _selectedLocalAsset is { IsBatchSelected: true }
-            ? VisibleLocalAssets.Where(asset => asset.IsBatchSelected)
-                .Select(asset => _catalog.Assets.FirstOrDefault(item => item.Id == asset.Id))
-                .OfType<LocalAsset>()
-                .ToArray()
-            : _selectedLocalAsset is { } selected
-                ? _catalog.Assets.Where(asset => asset.Id == selected.Id).ToArray()
-                : [];
-        NavigateTo("editor");
-        if (assets.Length == 0)
-        {
-            return;
-        }
-
-        try
-        {
-            await EditorWorkspace.ImportCatalogAssetsAsync(assets);
-        }
-        catch (Exception exception)
-        {
-            ClientDiagnostics.WriteException("open-editor-with-local-assets", exception, isFatal: false);
-        }
+        var editable = _selectedLocalAsset?.MediaType is LocalMediaType.Audio or LocalMediaType.Video ||
+            _selectedCloudAsset?.Asset.Category is ApiAssetCategory.Bgm or ApiAssetCategory.SoundEffect or ApiAssetCategory.Video;
+        if (editable && _selectedCloudAsset is { } cloud) { await EditCloudSourceWorkflowAsync(cloud); return; }
+        await OpenSelectedWorkspaceAssetAsync(editable);
     }
 
     private static void ObserveNavigationTask(Task task, string operation) =>
@@ -966,6 +890,7 @@ public sealed partial class MainWindow : Window
     {
         PauseTransfers();
         _serverOrigin = new Uri(_settings.ServerAddress, UriKind.Absolute);
+        if (!LocalTestProfile.Allows(_serverOrigin)) throw new InvalidOperationException("隔离测试包只连接本机 53791 服务。");
         var clientVersion = GetClientVersion();
         _api = new AssetLibraryApiClient(
             _httpClient,
@@ -1093,6 +1018,7 @@ public sealed partial class MainWindow : Window
         }
 
         ApplyCurrentUser(result.User);
+        ShowTransientNotification("登录成功");
         await ReloadLutsAsync();
         await UpdateSavedLoginAccountAsync(result);
         try
@@ -1347,30 +1273,11 @@ public sealed partial class MainWindow : Window
         }
 
         button.IsEnabled = false;
-        try
-        {
-            await _api.RestoreMyRecycleBinAssetAsync(item.Id);
-        }
-        catch (Exception exception)
-        {
-            UiLocalization.SetText(MyRecycleBinSummaryText, "恢复失败：{0}", UserMessage(exception));
-            button.IsEnabled = true;
-            return;
-        }
-
-        button.IsEnabled = true;
-        await Task.WhenAll(RefreshMyRecycleBinAsync(), RefreshCloudAssetsAsync());
-        try
-        {
+        await CompleteCloudMutationAsync(()=>_api.RestoreMyRecycleBinAssetAsync(item.Id),async()=>{
+            await Task.WhenAll(RefreshMyRecycleBinAsync(),RefreshCloudAssetsAsync());
             await RefreshDisplayedProfileAssetsAsync();
-        }
-        catch (Exception exception)
-        {
-            UiLocalization.SetText(
-                MyRecycleBinSummaryText,
-                "素材已恢复，但个人资料刷新失败：{0}",
-                UserMessage(exception));
-        }
+        },"素材已恢复。","恢复失败");
+        button.IsEnabled = true;
     }
 
     private async void PermanentlyDeleteMyRecycleBinAsset_OnClick(
@@ -1394,33 +1301,10 @@ public sealed partial class MainWindow : Window
         }
 
         button.IsEnabled = false;
-        try
-        {
-            await _api.PermanentlyDeleteMyRecycleBinAssetAsync(item.Id);
-        }
-        catch (Exception exception)
-        {
-            UiLocalization.SetText(
-                MyRecycleBinSummaryText,
-                "永久删除失败：{0}",
-                UserMessage(exception));
-            button.IsEnabled = true;
-            return;
-        }
-
+        await CompleteCloudMutationAsync(()=>_api.PermanentlyDeleteMyRecycleBinAssetAsync(item.Id),async()=>{
+            await RefreshMyRecycleBinAsync();await RefreshDisplayedProfileAssetsAsync();
+        },"素材已永久删除。","永久删除失败");
         button.IsEnabled = true;
-        await RefreshMyRecycleBinAsync();
-        try
-        {
-            await RefreshDisplayedProfileAssetsAsync();
-        }
-        catch (Exception exception)
-        {
-            UiLocalization.SetText(
-                MyRecycleBinSummaryText,
-                "素材已永久删除，但个人资料刷新失败：{0}",
-                UserMessage(exception));
-        }
     }
 
     private async void ClearMyRecycleBin_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -1541,7 +1425,9 @@ public sealed partial class MainWindow : Window
             ClearCloudFolders();
         }
 
+        var searchAccountChanged = _currentUser is not {} previousSearchUser || previousSearchUser.Id != user.Id || previousSearchUser.IsAdmin != user.IsAdmin || !previousSearchUser.Permissions.Order().SequenceEqual(user.Permissions.Order());
         _currentUser = user;
+        if (searchAccountChanged) { InvalidateCloudNavigationCache(); _lastSearch = null; _memberPage = 1; _assetSearchWindow?.AccountChanged(); }
         _transferService = AccountTransferService();
         ObserveNavigationTask(RestoreTransferTasksAsync(), "restore-account-transfer-tasks");
         _profileSnapshot = user;
@@ -1556,6 +1442,7 @@ public sealed partial class MainWindow : Window
         CurrentUserInitial.Text = displayName[..1].ToUpperInvariant();
         _ = LoadCurrentUserAvatarAsync(user.Id, user.HasAvatar);
         SessionStateDot.Background = ResourceBrush("SuccessBrush");
+        UpdateAccountVisuals();
         UiLocalization.SetText(CloudConnectionText, "已登录：{0}", displayName);
         UiLocalization.SetContent(ServerLoginButton, "切换账号");
         CloudLoginState.IsVisible = false;
@@ -1563,13 +1450,9 @@ public sealed partial class MainWindow : Window
         ObserveNavigationTask(RefreshCloudFoldersAsync(), "refresh-cloud-folders-after-login");
         UsersLoginState.IsVisible = false;
         UsersScroll.IsVisible = true;
-        AdminNav.IsVisible = user.IsAdmin;
+        WebAdminNav.IsVisible = user.IsAdmin;
         RecycleBinNav.IsVisible = HasCurrentUserPermission("assets.browse") &&
             HasCurrentUserPermission("assets.delete-own");
-        if (!user.IsAdmin && AdminWorkspace.IsVisible)
-        {
-            NavigateTo("local");
-        }
 
         if (!RecycleBinNav.IsVisible && RecycleBinPage.IsVisible)
         {
@@ -1606,6 +1489,10 @@ public sealed partial class MainWindow : Window
         }
 
         _currentUser = null;
+        _cachedSearchFolders = null;
+        _lastSearch = null;
+        _memberPage = 1;
+        _assetSearchWindow?.AccountChanged();
         UploadLocalAssetButton.IsEnabled = false;
         _profileSnapshot = null;
         _publicProfileSnapshot = null;
@@ -1617,7 +1504,7 @@ public sealed partial class MainWindow : Window
 
         UiLocalization.SetText(CurrentDisplayName, "本地模式");
         UiLocalization.SetText(CurrentUsername, "云端未登录");
-        CurrentUserInitial.Text = "-";
+        CurrentUserInitial.Text = "";
         ClearCurrentUserAvatar();
         SessionStateDot.Background = ResourceBrush("SecondaryTextBrush");
         UiLocalization.SetText(CloudConnectionText, chineseMessageFormat, arguments);
@@ -1629,7 +1516,7 @@ public sealed partial class MainWindow : Window
         UsersLoginState.IsVisible = true;
         UsersScroll.IsVisible = false;
         UsersEmptyState.IsVisible = false;
-        AdminNav.IsVisible = false;
+        WebAdminNav.IsVisible = false;
         RecycleBinNav.IsVisible = false;
         _cloudAssets = [];
         _users = [];
@@ -1934,7 +1821,7 @@ public sealed partial class MainWindow : Window
         target.ContextMenu?.Close();
         var menu = CreateLocalFolderContextMenu(node);
         target.ContextMenu = menu;
-        menu.Open(target);
+        OpenBoundedAssetMenu(menu, target, eventArgs);
         eventArgs.Handled = true;
     }
 
@@ -2035,32 +1922,22 @@ public sealed partial class MainWindow : Window
 
     private async void MainWindow_OnKeyDown(object? sender, KeyEventArgs eventArgs)
     {
-        if (LocalFolderRemoveConfirmationOverlay.IsVisible &&
-            LocalFolderRemoveCancelButton.IsEnabled &&
-            eventArgs.Key == Key.Escape)
+        if (ShortcutRuntime.Capture is not null || eventArgs.Handled || ShortcutRuntime.IsComposing(eventArgs.Source)) return;
+        if (LocalFolderRemoveConfirmationOverlay.IsVisible && LocalFolderRemoveCancelButton.IsEnabled && ShortcutRuntime.Matches("dialog.cancel", eventArgs))
+        { HideLocalFolderRemovalConfirmation(); eventArgs.Handled=true; return; }
+        // Explicit app search/navigation may use Ctrl combinations in text fields; media keys never do.
+        if (HandleBrowserKey(eventArgs)) { eventArgs.Handled = true; return; }
+        var command=ShortcutRuntime.Match("app",eventArgs);
+        if(IsTextEntryTarget(eventArgs.Source) && (eventArgs.KeyModifiers & (KeyModifiers.Control|KeyModifiers.Alt))==0) command=null;
+        if(command is null && !IsTextEntryTarget(eventArgs.Source))
         {
-            HideLocalFolderRemovalConfirmation();
-            eventArgs.Handled = true;
-            return;
+            if(eventArgs.Source is Controls.MediaWaveformView && ShortcutRuntime.Match("wave",eventArgs) is not null) return; // waveform owns only its focused seek keys
+            command=ShortcutRuntime.Match(_activePage=="player"?"player":_activePage=="editor"?"editor":_activePage is "local" or "shared"?"browser":"none",eventArgs);
         }
-
-        if (!PlayerPage.IsVisible ||
-            IsTextEntryTarget(eventArgs.Source) ||
-            !PlaybackShortcutCatalog.TryMatch(_settings.PlaybackShortcuts, eventArgs, out var action))
-        {
-            return;
-        }
-
-        eventArgs.Handled = true;
-        try
-        {
-            await ExecutePlaybackShortcutAsync(action);
-        }
-        catch (Exception exception)
-        {
-            ClientDiagnostics.WriteException("playback-shortcut", exception, isFatal: false);
-            UiLocalization.SetText(PlayerToolStatusText, "快捷键操作失败：{0}", UserMessage(exception));
-        }
+        if(command is null)return;
+        eventArgs.Handled=true;
+        try { await DispatchShortcutAsync(command); }
+        catch(Exception exception) { ClientDiagnostics.WriteException("application-shortcut",exception,isFatal:false);ShowTransientNotification("快捷键操作失败："+UserMessage(exception)); }
     }
 
     private static bool IsTextEntryTarget(object? source) =>
@@ -2243,6 +2120,11 @@ public sealed partial class MainWindow : Window
 
     private async void AddFolder_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
+        await AddFolder_OnClickAsync();
+    }
+
+    private async Task AddFolderFromPickerAsync()
+    {
         var folders = await RunNativePickerAsync(
             "add-local-folder",
             () => StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
@@ -2306,18 +2188,7 @@ public sealed partial class MainWindow : Window
 
     private async Task AddFolder_OnClickAsync()
     {
-        var folders = await RunNativePickerAsync(
-            "add-local-folder-click",
-            () => StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
-            {
-                Title = UiLocalization.Text("选择本地素材文件夹"),
-                AllowMultiple = false
-            }),
-            LocalSummaryText);
-        if (folders is { Count: > 0 } && !string.IsNullOrWhiteSpace(folders[0].Path.LocalPath))
-        {
-            await IndexFolderAsync(folders[0].Path.LocalPath);
-        }
+        await RunGuardedInteractionAsync("add-local-folder", AddFolderFromPickerAsync, LocalSummaryText);
     }
 
     private async void LocalFileImportDropTarget_OnPointerReleased(object? sender, PointerReleasedEventArgs eventArgs)
@@ -2346,45 +2217,26 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void SharedUploadDropTarget_OnPointerReleased(object? sender, PointerReleasedEventArgs eventArgs)
-    {
-        var click = !_uploadDropPointerMoved;
-        _uploadDropPointerStart = null;
-        _uploadDropPointerMoved = false;
-        if (click)
-        {
-            await ChooseCloudUpload_OnClickAsync();
-        }
-    }
-
-    private async Task ChooseCloudUpload_OnClickAsync()
-    {
-        if (_currentUser is null)
-        {
-            return;
-        }
-
-        var files = await RunNativePickerAsync(
-            "choose-cloud-upload-click",
-            () => StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = UiLocalization.Text("选择要上传的素材"),
-                AllowMultiple = true
-            }),
-            CloudSummaryText);
-        if (files is { Count: > 0 })
-        {
-            await PrepareCloudUploadAsync(files.Select(file => file.Path.LocalPath).Where(path => !string.IsNullOrWhiteSpace(path)).Cast<string>().ToArray(), _selectedCloudFolderId);
-        }
-    }
-
     private async Task IndexFolderAsync(string folderPath)
     {
+        if (_shutdownStarted) return;
         UiLocalization.SetText(LocalSummaryText, "正在扫描素材...");
+        var token = _localIndexLifetime.Token;
+        // File enumeration and metadata reads must not depend on whether LoadAsync yields.
+        var work = Task.Run(async () =>
+        {
+            if (!Directory.Exists(folderPath)) throw new DirectoryNotFoundException("文件夹不存在或无法访问，请检查权限后重试。");
+            return await _indexService.IndexFolderAsync(folderPath, cancellationToken: token);
+        }, token);
+        _localIndexTasks.Add(work);
+        using var trace = WindowLifecycleDiagnostics.Phase("local-index");
         try
         {
-            var result = await _indexService.IndexFolderAsync(folderPath);
+            var result = await work;
+            if (_shutdownStarted) return;
+            // SaveAsync has committed before publishing this catalog to any UI.
             _catalog = result.Catalog;
+            WindowLifecycleDiagnostics.Event("local-index.committed", detail: new { FolderId = result.Folder.Id, result.IndexedFileCount, Issues = result.Issues.Count });
             RebuildLocalFolderTree();
             ApplyLocalFilter();
             if (result.Issues.Count == 0)
@@ -2398,164 +2250,30 @@ public sealed partial class MainWindow : Window
                     "已索引 {0:N0} 个素材，{1:N0} 个位置暂不可读",
                     result.IndexedFileCount,
                     result.Issues.Count);
+                ClientDiagnostics.WriteException("local-index-partial", new IOException($"Index completed with {result.Issues.Count} inaccessible locations."), false);
             }
         }
-        catch (InvalidOperationException exception)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            UiLocalization.SetText(LocalSummaryText, "无法添加文件夹：{0}", exception.Message);
-            await new MessageDialogWindow("无法添加文件夹", exception.Message).ShowDialog(this);
+            if (!_shutdownStarted) ShowTransientNotification("文件夹索引已取消。");
         }
         catch (Exception exception)
         {
-            UiLocalization.SetText(LocalSummaryText, "扫描失败：{0}", exception.Message);
-        }
-    }
-
-    private void LocalFolderDropTarget_OnDragOver(object? sender, DragEventArgs eventArgs)
-    {
-        var dropped = SnapshotDroppedPaths(eventArgs);
-        var folderCount = dropped.Folders.Length;
-        var hasPendingFileTransfer = dropped.Files.Length + folderCount == 0 && ContainsFileTransfer(eventArgs);
-        var acceptsDrop = folderCount > 0 || hasPendingFileTransfer;
-        LocalFolderDropTarget.Classes.Set("dragActive", acceptsDrop);
-        eventArgs.DragEffects = acceptsDrop ? DragDropEffects.Copy : DragDropEffects.None;
-        if (folderCount > 0)
-        {
-            UiLocalization.SetText(
-                LocalSummaryText,
-                "释放鼠标连接 {0:N0} 个素材文件夹",
-                folderCount);
-        }
-
-        eventArgs.Handled = true;
-    }
-
-    private void LocalFolderDropTarget_OnDragLeave(object? sender, DragEventArgs eventArgs)
-    {
-        LocalFolderDropTarget.Classes.Set("dragActive", false);
-        eventArgs.Handled = true;
-    }
-
-    private void LocalFolderDropTarget_OnDrop(object? sender, DragEventArgs eventArgs)
-    {
-        var dropped = SnapshotDroppedPaths(eventArgs);
-        var containedFileTransfer = ContainsFileTransfer(eventArgs);
-        LocalFolderDropTarget.Classes.Set("dragActive", false);
-        eventArgs.DragEffects = dropped.Folders.Length > 0
-            ? DragDropEffects.Copy
-            : DragDropEffects.None;
-        eventArgs.Handled = true;
-        if (dropped.Folders.Length == 0 && containedFileTransfer && dropped.Files.Length == 0)
-        {
-            eventArgs.DragEffects = DragDropEffects.Copy;
-            UiLocalization.SetText(
-                LocalSummaryText,
-                "正在读取拖入的文件...");
-            var pendingTransfer = eventArgs.DataTransfer;
-            Dispatcher.UIThread.Post(
-                () => _ = ResolvePendingLocalFolderDropAsync(pendingTransfer),
-                DispatcherPriority.Background);
-            return;
-        }
-
-        QueueLocalFolderDrop(targetFolder: null, dropped.Folders);
-    }
-
-    private async Task ResolvePendingLocalFolderDropAsync(IDataTransfer dataTransfer)
-    {
-        for (var attempt = 0; attempt < 4; attempt++)
-        {
-            if (attempt > 0)
+            ClientDiagnostics.WriteException("local-index", exception, isFatal: false);
+            if (!_shutdownStarted)
             {
-                await Task.Delay(60 * attempt);
+                UiLocalization.SetText(LocalSummaryText, "无法添加文件夹：{0}", UserMessage(exception));
             }
-
-            var folders = SnapshotDroppedPaths(dataTransfer).Folders;
-            if (folders.Length == 0)
-            {
-                continue;
-            }
-
-            await HandleLocalFolderDropSafelyAsync(targetFolder: null, folders);
-            return;
         }
-
-        UiLocalization.SetText(
-            LocalSummaryText,
-            "未能读取拖入的文件夹，请重新拖入或使用“添加文件夹”按钮。");
+        finally { _localIndexTasks.Remove(work); }
     }
 
-    private void LocalFileImportDropTarget_OnDragOver(object? sender, DragEventArgs eventArgs)
-    {
-        var dropped = SnapshotDroppedPaths(eventArgs);
-        var target = SelectedLocalFileImportTarget();
-        var fileCount = dropped.Files.Length;
-        var pendingFileTransfer = fileCount + dropped.Folders.Length == 0 && ContainsFileTransfer(eventArgs);
-        var acceptsDrop = target is not null &&
-                          CanImportIntoLocalFolder(target) &&
-                          dropped.Folders.Length == 0 &&
-                          (fileCount > 0 || pendingFileTransfer);
-        LocalFileImportDropTarget.Classes.Set("dragActive", acceptsDrop);
-        eventArgs.DragEffects = acceptsDrop ? DragDropEffects.Copy : DragDropEffects.None;
-        if (acceptsDrop && target is not null)
-        {
-            SetLocalFileDropEffect(eventArgs, target, fileCount > 0 ? fileCount : null);
-        }
-        else if (dropped.Folders.Length > 0)
-        {
-            UiLocalization.SetText(LocalSummaryText, "这里只接收素材文件；请把文件夹拖到上方连接区域。");
-        }
-        eventArgs.Handled = true;
-    }
-
-    private void LocalFileImportDropTarget_OnDragLeave(object? sender, DragEventArgs eventArgs)
-    {
-        LocalFileImportDropTarget.Classes.Set("dragActive", false);
-        eventArgs.Handled = true;
-    }
-
-    private void LocalFileImportDropTarget_OnDrop(object? sender, DragEventArgs eventArgs)
-    {
-        var dropped = SnapshotDroppedPaths(eventArgs);
-        var containedFileTransfer = ContainsFileTransfer(eventArgs);
-        var target = SelectedLocalFileImportTarget();
-        LocalFileImportDropTarget.Classes.Set("dragActive", false);
-        eventArgs.DragEffects = target is not null &&
-                                CanImportIntoLocalFolder(target) &&
-                                dropped.Files.Length > 0
-            ? DragDropEffects.Copy
-            : DragDropEffects.None;
-        eventArgs.Handled = true;
-        if (target is null || !CanImportIntoLocalFolder(target))
-        {
-            if (dropped.Folders.Length > 0)
-            {
-                UiLocalization.SetText(LocalSummaryText, "这里只接收素材文件；请把文件夹拖到上方连接区域。");
-            }
-            return;
-        }
-
-        if (dropped.Files.Length == 0)
-        {
-            if (containedFileTransfer && dropped.Folders.Length == 0)
-            {
-                eventArgs.DragEffects = DragDropEffects.Copy;
-                UiLocalization.SetText(LocalSummaryText, "正在读取拖入的文件...");
-                var pendingTransfer = eventArgs.DataTransfer;
-                Dispatcher.UIThread.Post(
-                    () => _ = ResolvePendingLocalFileDropAsync(pendingTransfer, target),
-                    DispatcherPriority.Background);
-            }
-            else if (dropped.Folders.Length > 0)
-            {
-                UiLocalization.SetText(LocalSummaryText, "这里只接收素材文件；请把文件夹拖到上方连接区域。");
-            }
-
-            return;
-        }
-
-        QueueLocalFileDrop(target, dropped.Files);
-    }
+    private void LocalFolderDropTarget_OnDragOver(object? sender,DragEventArgs e) => LocalDropOver(LocalFolderDropTarget,e,null,foldersOnly:true);
+    private void LocalFolderDropTarget_OnDragLeave(object? sender,DragEventArgs e) => BrowserDrop_OnDragLeave(sender,e);
+    private void LocalFolderDropTarget_OnDrop(object? sender,DragEventArgs e) => ReceiveLocalDrop(LocalFolderDropTarget,e,null,foldersOnly:true);
+    private void LocalFileImportDropTarget_OnDragOver(object? sender,DragEventArgs e) => LocalDropOver(LocalFileImportDropTarget,e,SelectedLocalFileImportTarget());
+    private void LocalFileImportDropTarget_OnDragLeave(object? sender,DragEventArgs e) => BrowserDrop_OnDragLeave(sender,e);
+    private void LocalFileImportDropTarget_OnDrop(object? sender,DragEventArgs e) => ReceiveLocalDrop(LocalFileImportDropTarget,e,SelectedLocalFileImportTarget());
 
     private void CloudDragLocalNavigation_OnDragOver(object? sender, DragEventArgs eventArgs)
     {
@@ -2597,6 +2315,7 @@ public sealed partial class MainWindow : Window
 
         var isCloudDrag = HasActiveCloudAssetDrag();
         var isLocalDrag = HasActiveLocalAssetDrag();
+        if(!isCloudDrag&&!isLocalDrag){LocalDropOver(control,eventArgs,target);return;}
         var acceptsDrop = CanImportIntoLocalFolder(target) && (isCloudDrag || isLocalDrag);
         control.Classes.Set("dragActive", acceptsDrop);
         // Shell drags are intentionally advertised as Copy so Explorer and editing software
@@ -2637,6 +2356,7 @@ public sealed partial class MainWindow : Window
         }
 
         control.Classes.Set("dragActive", false);
+        if(!HasActiveCloudAssetDrag()&&!HasActiveLocalAssetDrag()){ReceiveLocalDrop(control,eventArgs,target,isNode:true);return;}
         var cloudAssets = _activeCloudDragAssets?.ToArray() ?? [];
         var localAssets = _activeLocalDragAssets?.ToArray() ?? [];
         var acceptsDrop = CanImportIntoLocalFolder(target) &&
@@ -2709,10 +2429,6 @@ public sealed partial class MainWindow : Window
             succeeded,
             target.DisplayName,
             failed);
-        if (succeeded > 0)
-        {
-            ShowTransientNotification("下载完成：{0:N0} 个素材", succeeded);
-        }
     }
 
     private async Task MoveLocalAssetsToFolderSafelyAsync(
@@ -2746,37 +2462,6 @@ public sealed partial class MainWindow : Window
             UiLocalization.SetText(LocalSummaryText, "移动素材失败：{0}", UserMessage(exception));
             await new MessageDialogWindow("无法移动素材", UserMessage(exception)).ShowDialog(this);
         }
-    }
-
-    private async Task ResolvePendingLocalFileDropAsync(
-        IDataTransfer dataTransfer,
-        LocalFolderNodeViewModel targetFolder)
-    {
-        for (var attempt = 0; attempt < 4; attempt++)
-        {
-            if (attempt > 0)
-            {
-                await Task.Delay(60 * attempt);
-            }
-
-            var files = SnapshotDroppedPaths(dataTransfer).Files;
-            if (files.Length == 0)
-            {
-                continue;
-            }
-
-            if (!CanImportIntoLocalFolder(targetFolder))
-            {
-                break;
-            }
-
-            await ImportFilesIntoLocalFolderSafelyAsync(targetFolder, files);
-            return;
-        }
-
-        UiLocalization.SetText(
-            LocalSummaryText,
-            "未能读取拖入的素材文件，请重新拖入或检查文件是否仍在原位置。");
     }
 
     private void SetLocalFileDropEffect(
@@ -2900,10 +2585,13 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        foreach (var folderPath in folderPaths)
-        {
-            await IndexFolderAsync(folderPath);
-        }
+        var messages=await OperationFeedback.CaptureAsync(async()=>{
+            foreach(var folderPath in folderPaths)await IndexFolderAsync(folderPath);
+        });
+        var connected=folderPaths.Count(path=>_catalog.Folders.Any(folder=>LocalPathComparer.Equals(Path.GetFullPath(folder.Path),Path.GetFullPath(path))));
+        var hasIssues=messages.Any(message=>message.Contains("暂不可读")||ToastSemantics.Classify(message) is ToastSeverity.Error or ToastSeverity.Warning);
+        OperationFeedback.Report(this,$"目录连接完成：成功 {connected} 个，失败 {folderPaths.Count-connected} 个。"+(hasIssues?"部分位置不可读或连接失败，请检查。":""),
+            connected==0?ToastSeverity.Error:hasIssues||connected!=folderPaths.Count?ToastSeverity.Warning:ToastSeverity.Success);
     }
 
     private async Task ImportFilesIntoLocalFolderAsync(
@@ -3330,9 +3018,11 @@ public sealed partial class MainWindow : Window
     {
         if (!_isLoading)
         {
-            ApplyLocalFilter();
+            WindowsImeCompatibility.DeferSearch(LocalSearchBox, ApplyLocalFilter);
         }
     }
+
+    private void LocalRecursiveSearch_OnClick(object? sender, RoutedEventArgs args) => ApplyLocalFilter();
 
     private void LocalFilter_OnSelectionChanged(object? sender, SelectionChangedEventArgs eventArgs)
     {
@@ -3472,6 +3162,7 @@ public sealed partial class MainWindow : Window
 
     private void ApplyLocalFilter()
     {
+        NotifySearchFoldersChanged(false);
         var selectedAssetIds = VisibleLocalAssets
             .Where(asset => asset.IsBatchSelected)
             .Select(asset => asset.Id)
@@ -3486,8 +3177,8 @@ public sealed partial class MainWindow : Window
         };
         var (sortBy, direction) = LocalSortFilter.SelectedIndex switch
         {
-            0 => (LocalAssetSortField.AddedAt, LocalSortDirection.Descending),
-            1 => (LocalAssetSortField.AddedAt, LocalSortDirection.Ascending),
+            0 => (LocalAssetSortField.LastModified, LocalSortDirection.Descending),
+            1 => (LocalAssetSortField.LastModified, LocalSortDirection.Ascending),
             2 => (LocalAssetSortField.FileName, LocalSortDirection.Ascending),
             3 => (LocalAssetSortField.FileName, LocalSortDirection.Descending),
             4 => (LocalAssetSortField.Size, LocalSortDirection.Descending),
@@ -3498,16 +3189,17 @@ public sealed partial class MainWindow : Window
             .Where(item => !item.IsAll && item.IsSelected)
             .Select(item => item.Name)
             .ToArray();
-        var folderScope = LocalAssetSearch.Apply(_catalog.Assets, new LocalAssetQuery
+        var folderScope = LocalAssetSearch.Scope(_catalog.Assets, _selectedLocalFolderId, _selectedLocalRelativeDirectoryPath);
+        if (_selectedLocalFolderId != null && LocalRecursiveSearchToggle.IsChecked != true &&
+            !string.IsNullOrWhiteSpace(LocalSearchBox.Text))
         {
-            FolderId = _selectedLocalFolderId,
-            RelativeDirectoryPath = _selectedLocalRelativeDirectoryPath
-        });
-        var result = LocalAssetSearch.Apply(_catalog.Assets, new LocalAssetQuery
+            var folder = NormalizeSearchDirectory(_selectedLocalRelativeDirectoryPath);
+            folderScope = folderScope.Where(asset => LocalPathComparer.Equals(
+                NormalizeSearchDirectory(Path.GetDirectoryName(asset.RelativePath)), folder)).ToArray();
+        }
+        var result = LocalAssetSearch.Apply(folderScope, new LocalAssetQuery
         {
             SearchText = LocalSearchBox.Text,
-            FolderId = _selectedLocalFolderId,
-            RelativeDirectoryPath = _selectedLocalRelativeDirectoryPath,
             MediaTypes = selectedMediaTypes,
             Tags = selectedTags,
             TagMatch = TagMatchMode.Any,
@@ -3517,38 +3209,26 @@ public sealed partial class MainWindow : Window
             SortDirection = direction
         });
 
-        _isLocalFilterLoading = true;
-        var previousTags = selectedTags.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        LocalTagFilters.Clear();
-        LocalTagFilters.Add(new CloudTagFilterItemViewModel(
-            "全部标签",
-            isAll: true,
-            isSelected: previousTags.Count == 0));
-        foreach (var tag in _catalog.TagLibrary.Order(StringComparer.OrdinalIgnoreCase))
-        {
-            LocalTagFilters.Add(new CloudTagFilterItemViewModel(
-                tag,
-                isAll: false,
-                isSelected: previousTags.Contains(tag)));
-        }
-
-        if (!LocalTagFilters.Any(item => item.IsSelected))
-        {
-            LocalTagFilters[0].IsSelected = true;
-        }
-
+        UpdateBrowserTagFilters(LocalTagFilters, _catalog.TagLibrary, selectedTags);
         UpdateLocalTagFilterLabel();
-        _isLocalFilterLoading = false;
+        UpdateLocalBreadcrumb();
 
-        CancelLocalThumbnailLoading();
-        DisposeLocalAssetCards();
-        foreach (var asset in result)
+        var roots = _catalog.Folders.ToDictionary(f => f.Id, f => Path.GetFileName(Path.TrimEndingDirectorySeparator(f.Path)));
+        var cards = result.Select(asset =>
         {
-            var card = AssetCardViewModel.FromLocalAsset(asset);
+            var card = LocalCard(asset, roots.GetValueOrDefault(asset.FolderId));
             card.IsBatchMode = _isLocalBatchMode;
             card.IsBatchSelected = selectedAssetIds.Contains(asset.Id);
-            VisibleLocalAssets.Add(card);
+            return card;
+        }).ToArray();
+        var resultsChanged = VisibleLocalAssets.ReplaceWith(cards);
+        _localViewport.UpdateSource(_selectedLocalFolderId, _selectedLocalRelativeDirectoryPath, resultsChanged);
+        if (resultsChanged)
+        {
+            CancelLocalThumbnailLoading();
+            if (_activePage == "local") CancelPendingHover();
         }
+        TrimRetainedCards();
 
         if (detailAssetId is { } selectedDetailId)
         {
@@ -3559,11 +3239,10 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                SelectLocalAsset(refreshedDetail);
+                if (!ReferenceEquals(refreshedDetail, _selectedLocalAsset)) SelectLocalAsset(refreshedDetail);
             }
         }
 
-        StartLocalThumbnailLoading();
         ScheduleAdaptiveAssetCardWidthUpdate();
         UpdateLocalSelectionState();
 
@@ -3609,32 +3288,54 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            foreach (var asset in VisibleLocalAssets
-                         .Where(item => item.IsAvailable)
-                         .ToArray())
+            var token = cancellation.Token;
+            await Task.Delay(65, token);
+            var cards = _localViewport.Priority;
+            var pixels = _localViewport.WavePixels;
+            // Restore waveform cache hits before probing or decoding any cold files.
+            foreach (var asset in cards.Where(card => card.IsAudio && card.IsAvailable && !card.HasThumbnail))
             {
-                cancellation.Token.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
                 try
                 {
-                    await LoadLocalDurationAsync(asset, cancellation.Token);
-                    var thumbnail = asset.MediaType == LocalMediaType.Audio
-                        ? await _mediaThumbnailService.GetOrCreateWaveformAsync(
-                            asset.FullPath,
-                            maximumWidth: 320,
-                            cancellation.Token)
-                        : await _mediaThumbnailService.GetOrCreateAsync(
-                            asset.FullPath,
-                            maximumEdge: 320,
-                            cancellation.Token);
+                    var cached = await Task.Run(() => _mediaThumbnailService.FindCachedWaveform(asset.FullPath, pixels), token);
+                    if (cached is null) continue;
+                    var bitmap = await Task.Run(() => new Bitmap(cached.CachePath), token);
+                    if (token.IsCancellationRequested || !_localViewport.Contains(asset)) bitmap.Dispose();
+                    else asset.SetThumbnail(bitmap, cached.CachePath);
+                }
+                catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { }
+            }
+
+            foreach (var asset in cards.Where(card => card.IsAvailable))
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    if (!asset.HasDuration && asset.IsTimedMedia) await LoadLocalDurationAsync(asset, token);
+                    if (asset.HasThumbnail && (!asset.IsAudio || asset.Thumbnail!.PixelSize.Width >= pixels)) continue;
+                    var thumbnail = await Task.Run(async () => asset.IsAudio
+                        ? await _mediaThumbnailService.GetOrCreateWaveformAsync(asset.FullPath, pixels, token)
+                        : await _mediaThumbnailService.GetOrCreateAsync(asset.FullPath, 320, token), token);
                     if (thumbnail is null || generation != _localThumbnailGeneration ||
-                        !VisibleLocalAssets.Contains(asset))
+                        !_localViewport.Contains(asset))
                     {
                         continue;
                     }
 
                     try
                     {
-                        asset.SetThumbnail(new Bitmap(thumbnail.CachePath));
+                        if (asset.HasThumbnail && asset.ThumbnailCachePath == thumbnail.CachePath) continue;
+                        var bitmap = await Task.Run(() => new Bitmap(thumbnail.CachePath), cancellation.Token);
+                        if (cancellation.IsCancellationRequested || generation != _localThumbnailGeneration || !_localViewport.Contains(asset))
+                        { bitmap.Dispose(); continue; }
+                        asset.SetThumbnail(bitmap, thumbnail.CachePath);
+                        if (asset.MediaType == LocalMediaType.Image && !asset.HasDimensions)
+                        {
+                            var size = await Task.Run(() => MediaThumbnailService.ReadImageDimensions(asset.FullPath), token);
+                            token.ThrowIfCancellationRequested();
+                            asset.SetDimensions(size.Width, size.Height);
+                        }
                         if (_selectedLocalAsset?.Id == asset.Id && asset.MediaType != LocalMediaType.Audio)
                         {
                             ResetDetailArtwork(asset.Thumbnail);
@@ -3676,35 +3377,34 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var source = new FileInfo(asset.FullPath);
-        var cacheKey = $"{source.FullName}|{source.Length}|{source.LastWriteTimeUtc.Ticks}";
-        if (_localDurationCache.TryGetValue(cacheKey, out var cached))
+        var metadata = await Task.Run(async () =>
         {
-            asset.SetDuration(cached);
-            return;
-        }
-
-        var probe = await _mediaAnalyzer.ProbeAsync(asset.FullPath, cancellationToken);
-        if (probe.Succeeded && probe.Information?.Duration is { } duration)
-        {
-            _localDurationCache[cacheKey] = duration;
-            asset.SetDuration(duration);
-        }
+            var source = new FileInfo(asset.FullPath);
+            var cacheKey = $"{source.FullName}|{source.Length}|{source.LastWriteTimeUtc.Ticks}";
+            if (_localMediaCache.TryGetValue(cacheKey, out var cached)) return cached;
+            var probe = await _mediaAnalyzer.ProbeAsync(asset.FullPath, cancellationToken);
+            if (!probe.Succeeded || probe.Information is not { } info) return default;
+            var video = info.Streams.FirstOrDefault(stream => stream.Kind == MediaStreamKind.Video && !stream.IsAttachedPicture);
+            if (_localMediaCache.Count >= 16384) _localMediaCache.Clear();
+            return _localMediaCache[cacheKey] = (info.Duration, video?.Width ?? 0, video?.Height ?? 0);
+        }, cancellationToken);
+        if (cancellationToken.IsCancellationRequested) return;
+        asset.SetDuration(metadata.Duration);
+        asset.SetDimensions(metadata.Width, metadata.Height);
     }
 
     private void CancelLocalThumbnailLoading()
     {
+        _localViewport.NeedsReload = true;
         _localThumbnailGeneration++;
         Interlocked.Exchange(ref _localThumbnailCancellation, null)?.Cancel();
     }
 
     private void DisposeLocalAssetCards()
     {
-        var cards = VisibleLocalAssets.ToArray();
-        foreach (var card in cards)
-        {
-            card.Dispose();
-        }
+        _localViewport.Clear();
+        foreach (var card in _localCardCache.Values) card.Card.Dispose();
+        _localCardCache.Clear();
         VisibleLocalAssets.Clear();
     }
 
@@ -3722,14 +3422,18 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            if (_cloudDerivativeService is null)
+            var service = _cloudDerivativeService;
+            if (service is null)
             {
                 return;
             }
 
-            var targets = VisibleCloudAssets
-                .Concat(ProfileAssets)
-                .Where(item => item.Asset.HasOriginal)
+            await Task.Delay(60, cancellation.Token);
+            IEnumerable<CloudAssetCardViewModel> activeCards = _activePage == "profile" ? ProfileAssets : _cloudViewport.Priority;
+            if (_activePage == "shared")
+                ObserveNavigationTask(LoadDownloadHintsAsync(_cloudViewport.Priority, cancellation.Token), "download-hints");
+            var targets = activeCards
+                .Where(item => item.Asset.HasOriginal && !item.HasThumbnail)
                 .GroupBy(item => (item.Id, item.Asset.CurrentVersionId))
                 .Select(group => group.ToArray())
                 .ToArray();
@@ -3738,10 +3442,8 @@ public sealed partial class MainWindow : Window
                 cancellation.Token.ThrowIfCancellationRequested();
                 try
                 {
-                    var cachePath = await _cloudDerivativeService.GetCachedDerivativeAsync(
-                        cards[0].Asset,
-                        AssetDerivativeKind.Thumbnail,
-                        cancellation.Token);
+                    var cachePath = await Task.Run(() => service.GetCachedDerivativeAsync(
+                        cards[0].Asset, AssetDerivativeKind.Thumbnail, cancellation.Token), cancellation.Token);
                     if (cachePath is null || generation != _cloudThumbnailGeneration)
                     {
                         continue;
@@ -3749,7 +3451,10 @@ public sealed partial class MainWindow : Window
 
                     foreach (var card in cards)
                     {
-                        TrySetCloudThumbnailFromCache(card, cachePath, generation);
+                        if (card.HasThumbnail && card.ThumbnailCachePath == cachePath) continue;
+                        var bitmap = await Task.Run(() => new Bitmap(cachePath), cancellation.Token);
+                        if (card.IsAudio && card.Thumbnail?.PixelSize.Width >= bitmap.PixelSize.Width) bitmap.Dispose();
+                        else TrySetCloudThumbnailFromCache(card, cachePath, bitmap, generation);
                     }
                 }
                 catch (OperationCanceledException)
@@ -3772,20 +3477,34 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task UpgradeCloudWaveAsync(CloudAssetCardViewModel card, string path, CancellationToken token)
+    {
+        var pixels = _cloudViewport.WavePixels;
+        if (card.Thumbnail?.PixelSize.Width >= pixels) return;
+        var generation = _cloudThumbnailGeneration;
+        var wave = await Task.Run(() => _mediaThumbnailService.GetOrCreateWaveformAsync(path, pixels, token), token);
+        if (wave == null || token.IsCancellationRequested || generation != _cloudThumbnailGeneration) return;
+        var bitmap = await Task.Run(() => new Bitmap(wave.CachePath), token);
+        if (token.IsCancellationRequested || card.Thumbnail?.PixelSize.Width >= pixels) bitmap.Dispose();
+        else TrySetCloudThumbnailFromCache(card, wave.CachePath, bitmap, generation);
+    }
+
     private bool TrySetCloudThumbnailFromCache(
         CloudAssetCardViewModel asset,
         string cachePath,
+        Bitmap bitmap,
         int generation)
     {
-        if (!File.Exists(cachePath) || generation != _cloudThumbnailGeneration ||
-            !VisibleCloudAssets.Contains(asset) && !ProfileAssets.Contains(asset))
+        if (generation != _cloudThumbnailGeneration ||
+            !_cloudViewport.Contains(asset) && !ProfileAssets.Contains(asset))
         {
+            bitmap.Dispose();
             return false;
         }
 
         try
         {
-            asset.SetThumbnail(new Bitmap(cachePath));
+            asset.SetThumbnail(bitmap, cachePath);
             if (_selectedCloudAsset?.Id == asset.Id &&
                 asset.Asset.Category is not (ApiAssetCategory.Bgm or ApiAssetCategory.SoundEffect))
             {
@@ -3805,19 +3524,20 @@ public sealed partial class MainWindow : Window
 
     private void CancelCloudThumbnailLoading()
     {
+        _cloudViewport.NeedsReload = true;
         _cloudThumbnailGeneration++;
         Interlocked.Exchange(ref _cloudThumbnailCancellation, null)?.Cancel();
     }
 
     private void DisposeCloudAssetCards()
     {
-        var cards = VisibleCloudAssets.ToArray();
-        foreach (var card in cards)
-        {
-            card.Dispose();
-        }
+        _directory = null;
+        _cloudSelectionResultKey = null;
+        _cloudViewport.Clear(forget: true);
+        InvalidateCloudNavigationCache();
+        foreach (var card in _cloudCardCache.Values) card.Card.Dispose();
+        _cloudCardCache.Clear();
         VisibleCloudAssets.Clear();
-
         UpdateCloudSelectionState();
     }
 
@@ -3865,8 +3585,11 @@ public sealed partial class MainWindow : Window
     {
         var isGrid = _settings.LocalAssetDisplayMode == AssetDisplayMode.Grid;
         var hasResults = _catalog.Folders.Length > 0 && VisibleLocalAssets.Count > 0;
+        var mode = _settings.LocalAssetDisplayMode;
+        UpdateBrowserTools();
+        ScheduleAdaptiveAssetCardWidthUpdate();
         LocalGridViewButton.Classes.Set("selected", isGrid);
-        LocalListViewButton.Classes.Set("selected", !isGrid);
+        LocalListViewButton.Classes.Set("selected", mode == AssetDisplayMode.List);
         LocalAssetScroll.IsVisible = hasResults && isGrid;
         LocalAssetListScroll.IsVisible = hasResults && !isGrid;
     }
@@ -3896,19 +3619,21 @@ public sealed partial class MainWindow : Window
         var showsLuts = _cloudCategoryFilterIndex == 5;
         var isGrid = _settings.CloudAssetDisplayMode == AssetDisplayMode.Grid;
         var hasResults = _currentUser is not null && VisibleCloudAssets.Count > 0;
+        var mode = _settings.CloudAssetDisplayMode;
+        UpdateBrowserTools();
+        ScheduleAdaptiveAssetCardWidthUpdate();
         CloudGridViewButton.Classes.Set("selected", isGrid);
-        CloudListViewButton.Classes.Set("selected", !isGrid);
-        CloudLutGridViewButton.Classes.Set("selected", isGrid);
-        CloudLutListViewButton.Classes.Set("selected", !isGrid);
-        CloudAssetFilterPanel.IsVisible = !showsLuts && _cloudFiltersExpanded;
-        CloudDirectoryHeader.IsVisible = !showsLuts && _currentUser is not null;
+        CloudListViewButton.Classes.Set("selected", mode == AssetDisplayMode.List);
+        CloudSummaryText.IsVisible = false;
         ApplyCloudFolderHeight();
-        CloudAssetSectionHeader.IsVisible = !showsLuts && _currentUser is not null;
-        CloudLutViewModePanel.IsVisible = showsLuts;
+        CloudAssetSectionHeader.IsVisible = false;
+        CloudSearchBox.IsVisible = !showsLuts;
+        CloudSortFilter.IsVisible = !showsLuts;
+        ArrangeCloudToolbar();
+        UpdateToolbarSelection();
         CloudAssetScroll.IsVisible = !showsLuts && hasResults && isGrid;
         CloudAssetListScroll.IsVisible = !showsLuts && hasResults && !isGrid;
         CloudEmptyState.IsVisible = !showsLuts && _currentUser is not null && !hasResults;
-        CloudBatchToolbar.IsVisible = !showsLuts && _currentUser is not null;
         CloudLutScroll.IsVisible = showsLuts && _currentUser is not null && SharedCloudLuts.Count > 0 && isGrid;
         CloudLutListScroll.IsVisible = showsLuts && _currentUser is not null && SharedCloudLuts.Count > 0 && !isGrid;
         CloudLutEmptyState.IsVisible = showsLuts && _currentUser is not null && SharedCloudLuts.Count == 0;
@@ -3918,59 +3643,36 @@ public sealed partial class MainWindow : Window
 
     private void ApplyCloudFolderHeight()
     {
-        var visible = CloudDirectoryHeader.IsVisible;
-        CloudFolderHeightSplitter.IsVisible = visible;
-        var row = CloudContentsGrid.RowDefinitions[1];
-        // Header + breadcrumb + one complete 58px folder card, including its spacing.
-        var minimum = Math.Max(156, CloudDirectoryHeader.RowDefinitions[0].ActualHeight +
-            CloudDirectoryHeader.RowDefinitions[1].ActualHeight + 16 + 66 + 8);
-        row.MinHeight = visible ? minimum : 0;
-        row.MaxHeight = visible ? Math.Max(minimum, CloudContentsGrid.Bounds.Height -
-            CloudContentsGrid.RowDefinitions[0].ActualHeight - 12 - 120) : double.PositiveInfinity;
-        row.Height = new GridLength(visible ? Math.Clamp(_settings.CloudFolderHeight, minimum, row.MaxHeight) : 0);
-        CloudContentsGrid.RowDefinitions[2].Height = new GridLength(visible ? 12 : 0);
+        // 文件夹统一从左侧树导航；中央只占一行面包屑工具栏。
+        CloudContentsGrid.RowDefinitions[1].Height = GridLength.Auto;
+        CloudContentsGrid.RowDefinitions[1].MinHeight = 0;
+        CloudContentsGrid.RowDefinitions[2].Height = new GridLength(0);
     }
 
-    private async void CloudFolderHeight_OnReleased(object? sender, PointerReleasedEventArgs args)
+    private async void CloudSelectAll_OnChanged(object? sender, RoutedEventArgs eventArgs)
     {
-        if (_isLoading || !CloudDirectoryHeader.IsVisible) return;
-        _settings = _settings with { CloudFolderHeight = Math.Max(156, CloudContentsGrid.RowDefinitions[1].ActualHeight) };
-        try { await SaveSettingsAsync(); }
-        catch (Exception exception) { ClientDiagnostics.WriteException("cloud-folder-height-save", exception, isFatal: false); }
-    }
-
-    private void CloudAssetSelection_OnChanged(object? sender, RoutedEventArgs eventArgs)
-    {
-        if (_isUpdatingCloudSelection)
+        if (_isUpdatingCloudSelection || _isCloudBatchOperationRunning || VisibleCloudAssets.Count == 0)
         {
             return;
         }
 
-        if (sender is CheckBox
+        if (_selectingAll) return;
+        if (_directory?.HasMore == true)
+        {
+            _selectingAll = true;
+            try
             {
-                DataContext: CloudAssetCardViewModel asset,
-                IsChecked: { } isChecked
-            })
-        {
-            asset.IsSelected = isChecked;
+                if (!await LoadMoreAssetsAsync(true)) { UpdateCloudSelectionState(); return; }
+            }
+            finally { _selectingAll = false; }
         }
-
-        UpdateCloudSelectionState();
-    }
-
-    private void CloudSelectAll_OnChanged(object? sender, RoutedEventArgs eventArgs)
-    {
-        if (_isUpdatingCloudSelection || CloudSelectAllCheckBox.IsChecked is not { } isChecked)
-        {
-            return;
-        }
-
         _isUpdatingCloudSelection = true;
         try
         {
+            var select = !VisibleCloudAssets.All(asset => asset.IsSelected);
             foreach (var asset in VisibleCloudAssets)
             {
-                asset.IsSelected = isChecked;
+                asset.IsSelected = select;
             }
         }
         finally
@@ -3979,11 +3681,13 @@ public sealed partial class MainWindow : Window
         }
 
         UpdateCloudSelectionState();
+        SyncCheckedTarget();
     }
 
     private void UpdateCloudSelectionState()
     {
         var selected = VisibleCloudAssets.Where(asset => asset.IsSelected).ToArray();
+        _checkedCloudCount = selected.Length;
         var selectedOwnCount = _currentUser is null
             ? 0
             : selected.Count(asset => asset.Asset.UploadedBy.Id == _currentUser.Id);
@@ -3998,7 +3702,7 @@ public sealed partial class MainWindow : Window
             CloudSelectAllCheckBox.IsChecked = selected.Length switch
             {
                 0 => false,
-                _ when selected.Length == VisibleCloudAssets.Count => true,
+                _ when selected.Length == VisibleCloudAssets.Count && _directory?.HasMore != true => true,
                 _ => null
             };
         }
@@ -4007,22 +3711,22 @@ public sealed partial class MainWindow : Window
             _isUpdatingCloudSelection = false;
         }
 
-        var summaryFormat = selected.Length switch
-        {
-            0 => "未选择素材",
-            _ when !allOwn && !isAdmin => "已选 {0:N0} 项（含非本人素材，仅可批量下载）",
-            _ when !allDownloadable => "已选 {0:N0} 项（含等待上传的素材）",
-            _ => "已选 {0:N0} 项"
-        };
-        UiLocalization.SetText(CloudSelectionSummaryText, summaryFormat, selected.Length);
+        UiLocalization.SetText(CloudSelectionSummaryText, "已选 {0:N0} 项", selected.Length);
+        CloudBatchActions.IsVisible = selected.Length > 0;
+        var allowSelection = _currentUser is not null && _cloudCategoryFilterIndex != 5;
+        CloudBatchToolbar.IsVisible = allowSelection && selected.Length > 0;
+        CloudPickAll.IsVisible = allowSelection && selected.Length == 0 && VisibleCloudAssets.Count > 0;
+        CloudPickAll.IsEnabled = !_isCloudBatchOperationRunning;
         BatchDownloadCloudAssetsButton.IsEnabled = !_isCloudBatchOperationRunning && allDownloadable &&
             HasCurrentUserPermission("assets.download");
+        BatchPrepareCloudAssetsButton.IsEnabled = BatchDownloadCloudAssetsButton.IsEnabled;
         BatchTagCloudAssetsButton.IsEnabled = !_isCloudBatchOperationRunning && allOwn &&
             HasCurrentUserPermission("assets.tags");
         BatchMoveCloudAssetsButton.IsEnabled = !_isCloudBatchOperationRunning && selected.Length > 0 &&
             (isAdmin || allOwn && HasCurrentUserPermission("assets.edit-own"));
         BatchRecycleCloudAssetsButton.IsEnabled = !_isCloudBatchOperationRunning && allOwn &&
             HasCurrentUserPermission("assets.delete-own");
+        UpdateSelectionActions();
     }
 
     private void SetCloudBatchOperationRunning(bool isRunning)
@@ -4056,18 +3760,7 @@ public sealed partial class MainWindow : Window
         }
 
         var operationDirectory = destination.DirectoryPath;
-        _settings = _settings with
-        {
-            PersistentDownloadDirectory = destination.SetAsDefault
-                ? destination.DirectoryPath
-                : _settings.PersistentDownloadDirectory,
-            DownloadToDefaultDirectory = destination.UseDefaultForFuture
-        };
-        if (destination.SetAsDefault)
-        {
-            DownloadDirectoryText.Text = destination.DirectoryPath;
-        }
-        await SaveSettingsAsync();
+        await ApplyDownloadDestinationAsync(destination);
 
         SetCloudBatchOperationRunning(true);
         try
@@ -4107,10 +3800,6 @@ public sealed partial class MainWindow : Window
                     failed);
             }
 
-            if (succeeded > 0)
-            {
-                ShowTransientNotification("下载完成：{0:N0} 个素材", succeeded);
-            }
         }
         finally
         {
@@ -4272,13 +3961,14 @@ public sealed partial class MainWindow : Window
         var confirmed = await new MessageDialogWindow(
                 "批量移至回收站",
                 UiLocalization.Format(
-                    "将选中的 {0:N0} 个素材移至个人回收站，并保留 15 天。",
+                    "将选中的 {0:N0} 个素材移至个人回收站，保留期限以团队设置为准。",
                     selected.Length),
                 "确认移入",
                 "取消")
             .ShowDialog<bool>(this);
         if (!confirmed)
         {
+            OperationFeedback.Report(this,"已取消批量移入回收站。",ToastSeverity.Warning);
             return;
         }
 
@@ -4341,7 +4031,8 @@ public sealed partial class MainWindow : Window
     {
         if (!_isLoading && !_isCloudFilterLoading && _currentUser is not null)
         {
-            _ = RefreshCloudAssetsAsync();
+            if (ReferenceEquals(sender,CloudSearchBox)) WindowsImeCompatibility.DeferSearch(CloudSearchBox,()=>_ = RefreshCloudAssetsAsync());
+            else _ = RefreshCloudAssetsAsync();
         }
     }
 
@@ -4352,6 +4043,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        CloudFilterToggleButton.Flyout?.Hide();
         var selectedIndex = category switch
         {
             "bgm" => 1,
@@ -4388,7 +4080,6 @@ public sealed partial class MainWindow : Window
         var selected = CloudTagFilters.FirstOrDefault(item => !item.IsAll && item.IsSelected);
         SelectCloudTags(selected);
         UpdateCloudTagFilterLabel();
-        RefreshCloudAssetsForFilterChange();
     }
 
     private void CloudTagFilter_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -4423,7 +4114,6 @@ public sealed partial class MainWindow : Window
             flyout.Hide();
         }
 
-        RefreshCloudAssetsForFilterChange();
     }
 
     private void SelectCloudTags(CloudTagFilterItemViewModel? selected)
@@ -4467,214 +4157,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void CloudDateFilter_OnChanged(object? sender, SelectionChangedEventArgs eventArgs)
-    {
-        if (!_isLoading && !_isCloudFilterLoading && _currentUser is not null)
-        {
-            _ = RefreshCloudAssetsAsync();
-        }
-    }
-
     private async void RefreshCloud_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
         await StopDetailPreviewAsync(savePosition: false);
         _previewSession.ResetForLibraryRefresh();
         await RefreshCloudLibraryAsync();
-    }
-
-    private async Task RefreshCloudAssetsAsync()
-    {
-        if (_api is null || _currentUser is null)
-        {
-            return;
-        }
-
-        var requestVersion = Interlocked.Increment(ref _cloudRequestVersion);
-        var expectedUserId = _currentUser.Id;
-        var cancellation = StartLatestRefresh(ref _cloudRefreshCancellation);
-        var cancellationToken = cancellation.Token;
-        var category = _cloudCategoryFilterIndex switch
-        {
-            1 => ApiAssetCategory.Bgm,
-            2 => ApiAssetCategory.SoundEffect,
-            3 => ApiAssetCategory.Video,
-            4 => ApiAssetCategory.Image,
-            _ => (ApiAssetCategory?)null
-        };
-        var (sort, order) = CloudSortFilter.SelectedIndex switch
-        {
-            0 => (ApiAssetSort.UploadedAt, ApiSortOrder.Descending),
-            1 => (ApiAssetSort.UploadedAt, ApiSortOrder.Ascending),
-            2 => (ApiAssetSort.Name, ApiSortOrder.Ascending),
-            3 => (ApiAssetSort.Name, ApiSortOrder.Descending),
-            4 => (ApiAssetSort.Size, ApiSortOrder.Descending),
-            _ => (ApiAssetSort.Name, ApiSortOrder.Ascending)
-        };
-        var requestedTags = CloudTagFilters
-            .Where(item => !item.IsAll && item.IsSelected)
-            .Select(item => item.Name)
-            .ToArray();
-        var serverTag = requestedTags.Length == 1 ? requestedTags[0] : null;
-
-        UiLocalization.SetText(CloudSummaryText, "正在读取共享素材...");
-        try
-        {
-            if (_cloudCategoryFilterIndex == 5)
-            {
-                var luts = await ListAllSharedCloudLutsAsync(cancellationToken);
-                if (requestVersion != Volatile.Read(ref _cloudRequestVersion) ||
-                    _currentUser?.Id != expectedUserId ||
-                    cancellationToken.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                RebuildSharedCloudLuts(luts);
-                ApplyCloudAssetDisplayMode();
-                UiLocalization.SetText(CloudSummaryText, "共 {0:N0} 个团队 LUT", luts.Count);
-                UiLocalization.SetText(CloudConnectionText, "已登录：{0}", _currentUser.DisplayName);
-                return;
-            }
-
-            var query = new ApiAssetListQuery(
-                Search: CloudSearchBox.Text,
-                Category: category,
-                Tag: serverTag,
-                Sort: sort,
-                Order: order,
-                UploadedFrom: StartOfLocalDateUtc(CloudFromDateFilter.SelectedDate),
-                UploadedTo: EndOfLocalDateUtc(CloudToDateFilter.SelectedDate),
-                FolderId: _selectedCloudFolderId,
-                IncludeDescendantFolders: CloudRecursiveSearchToggle.IsChecked == true &&
-                                          !string.IsNullOrWhiteSpace(CloudSearchBox.Text),
-                RootOnly: _selectedCloudFolderId is null &&
-                          !(CloudRecursiveSearchToggle.IsChecked == true &&
-                            !string.IsNullOrWhiteSpace(CloudSearchBox.Text)));
-            var assetsTask = ListAllAssetsAsync(query, cancellationToken);
-            var tagsTask = _api.ListTagsAsync(cancellationToken);
-            await Task.WhenAll(assetsTask, tagsTask);
-            if (requestVersion != Volatile.Read(ref _cloudRequestVersion) ||
-                _currentUser?.Id != expectedUserId ||
-                cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            var availableTags = await tagsTask;
-            var availableTagNames = availableTags
-                .Select(tag => tag.Name)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var selectedTags = requestedTags.Where(availableTagNames.Contains).ToArray();
-            var assets = await assetsTask;
-            if (requestedTags.Length == 1 && selectedTags.Length == 0)
-            {
-                assets = await ListAllAssetsAsync(query with { Tag = null }, cancellationToken);
-            }
-            else if (requestedTags.Length > 1 && selectedTags.Length > 0)
-            {
-                var selectedTagSet = selectedTags.ToHashSet(StringComparer.OrdinalIgnoreCase);
-                assets = assets
-                    .Where(asset => asset.Tags.Any(selectedTagSet.Contains))
-                    .ToArray();
-            }
-
-            if (requestVersion != Volatile.Read(ref _cloudRequestVersion) ||
-                _currentUser?.Id != expectedUserId ||
-                cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            var selectedAssetIds = VisibleCloudAssets
-                .Where(asset => asset.IsSelected)
-                .Select(asset => asset.Id)
-                .ToHashSet();
-            _cloudAssets = assets;
-            ClearSharedCloudLuts();
-            var detailAssetId = _selectedCloudAsset?.Id;
-            CancelCloudThumbnailLoading();
-            DisposeCloudAssetCards();
-            foreach (var asset in _cloudAssets)
-            {
-                VisibleCloudAssets.Add(new CloudAssetCardViewModel(asset)
-                {
-                    IsSelected = selectedAssetIds.Contains(asset.Id)
-                });
-            }
-            StartCloudThumbnailLoading();
-            ScheduleAdaptiveAssetCardWidthUpdate();
-            if (detailAssetId is { } selectedDetailId)
-            {
-                var refreshedDetail = VisibleCloudAssets.FirstOrDefault(asset => asset.Id == selectedDetailId);
-                if (refreshedDetail is null)
-                {
-                    CloseDetail_OnClick(null, new RoutedEventArgs());
-                }
-                else
-                {
-                    SelectCloudAsset(refreshedDetail);
-                }
-            }
-
-            _isCloudFilterLoading = true;
-            var previousTags = selectedTags.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            CloudTagFilters.Clear();
-            CloudTagFilters.Add(new CloudTagFilterItemViewModel(
-                "全部标签",
-                isAll: true,
-                isSelected: previousTags.Count == 0));
-            foreach (var tag in availableTags.OrderBy(tag => tag.Name, StringComparer.OrdinalIgnoreCase))
-            {
-                CloudTagFilters.Add(new CloudTagFilterItemViewModel(
-                    tag.Name,
-                    isAll: false,
-                    isSelected: previousTags.Contains(tag.Name)));
-            }
-
-            if (!CloudTagFilters.Any(item => item.IsSelected))
-            {
-                CloudTagFilters[0].IsSelected = true;
-            }
-
-            UpdateCloudTagFilterLabel();
-            _isCloudFilterLoading = false;
-            ApplyCloudAssetDisplayMode();
-            UiLocalization.SetText(CloudSummaryText, "共 {0:N0} 个素材", assets.Count);
-            UiLocalization.SetText(CloudConnectionText, "已登录：{0}", _currentUser.DisplayName);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception exception)
-        {
-            if (requestVersion != Volatile.Read(ref _cloudRequestVersion) ||
-                _currentUser?.Id != expectedUserId ||
-                cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            if (await HandleSessionFailureAsync(exception) ||
-                requestVersion != Volatile.Read(ref _cloudRequestVersion) ||
-                _currentUser?.Id != expectedUserId ||
-                cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            _isCloudFilterLoading = false;
-            UiLocalization.SetText(CloudSummaryText, "刷新失败：{0}", UserMessage(exception));
-        }
-        finally
-        {
-            FinishLatestRefresh(ref _cloudRefreshCancellation, cancellation);
-        }
-    }
-
-    private void UpdateAdaptiveAssetCardWidths()
-    {
-        ApplyAdaptiveCardWidth(VisibleLocalAssets, LocalAssetScroll.Bounds.Width);
-        ApplyAdaptiveCardWidth(VisibleCloudAssets, CloudAssetScroll.Bounds.Width);
     }
 
     private void ScheduleAdaptiveAssetCardWidthUpdate()
@@ -4691,42 +4178,10 @@ public sealed partial class MainWindow : Window
                 _adaptiveCardWidthUpdatePending = false;
                 if (!_shutdownStarted)
                 {
-                    UpdateAdaptiveAssetCardWidths();
+                    RenderBrowserViewport();
                 }
             },
             DispatcherPriority.Background);
-    }
-
-    private static void ApplyAdaptiveCardWidth<T>(IEnumerable<T> items, double viewportWidth)
-        where T : class
-    {
-        const double gap = 12;
-        const double minimumWidth = 190;
-        const double preferredWidth = 218;
-        const double maximumWidth = 300;
-        var available = viewportWidth - 14;
-        if (available < minimumWidth)
-        {
-            return;
-        }
-
-        var minimumColumns = Math.Max(1, (int)Math.Ceiling((available + gap) / (maximumWidth + gap)));
-        var maximumColumns = Math.Max(1, (int)Math.Floor((available + gap) / (minimumWidth + gap)));
-        var preferredColumns = Math.Max(1, (int)Math.Floor((available + gap) / (preferredWidth + gap)));
-        var columns = Math.Clamp(preferredColumns, minimumColumns, maximumColumns);
-        var width = Math.Clamp((available - gap * (columns - 1)) / columns, minimumWidth, maximumWidth);
-        foreach (var item in items)
-        {
-            switch (item)
-            {
-                case AssetCardViewModel local:
-                    local.CardWidth = width;
-                    break;
-                case CloudAssetCardViewModel cloud:
-                    cloud.CardWidth = width;
-                    break;
-            }
-        }
     }
 
     private async void RefreshUsers_OnClick(object? sender, RoutedEventArgs eventArgs) =>
@@ -4736,8 +4191,17 @@ public sealed partial class MainWindow : Window
     {
         if (!_isLoading && _currentUser is not null)
         {
+            _memberPage = 1;
             _ = RefreshUsersAsync();
         }
+    }
+
+    private int _memberPage = 1;
+
+    private async void UsersPage_OnClick(object? sender, RoutedEventArgs args)
+    {
+        _memberPage = Math.Max(1, _memberPage + (sender == UsersNext ? 1 : -1));
+        await RefreshUsersAsync();
     }
 
     private async Task RefreshUsersAsync()
@@ -4755,7 +4219,7 @@ public sealed partial class MainWindow : Window
         try
         {
             var page = await _api.ListUsersAsync(
-                new ApiUserListQuery(UserSearchBox.Text, PageSize: 100),
+                new ApiUserListQuery(UserSearchBox.Text, Page: _memberPage, PageSize: 100),
                 cancellationToken);
             if (requestVersion != Volatile.Read(ref _userRequestVersion) ||
                 _currentUser?.Id != expectedUserId ||
@@ -4764,6 +4228,16 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            var last = Math.Max(1, (page.Total + 99) / 100);
+            if (_memberPage > last)
+            {
+                _memberPage = last;
+                await RefreshUsersAsync();
+                return;
+            }
+            UsersPrevious.IsVisible = UsersNext.IsVisible = last > 1;
+            UsersPrevious.IsEnabled = _memberPage > 1;
+            UsersNext.IsEnabled = _memberPage < last;
             _users = page.Items;
             DisposeUserCards();
             var avatarCards = new List<UserCardViewModel>();
@@ -4782,22 +4256,9 @@ public sealed partial class MainWindow : Window
                 await LoadUserCardAvatarAsync(card, requestVersion, cancellationToken);
             }
 
+            if (requestVersion != _userRequestVersion || cancellationToken.IsCancellationRequested) return;
             UsersEmptyState.IsVisible = page.Items.Count == 0;
-            if (page.Total > page.Items.Count)
-            {
-                UiLocalization.SetText(
-                    UsersSummaryText,
-                    "显示前 {0:N0} / {1:N0} 位成员",
-                    page.Items.Count,
-                    page.Total);
-            }
-            else
-            {
-                UiLocalization.SetText(
-                    UsersSummaryText,
-                    "共 {0:N0} 位成员（含已停用账号）",
-                    page.Total);
-            }
+            UsersSummaryText.Text = $"第 {_memberPage} / {last} 页 · 共 {page.Total:N0} 位成员（含已停用账号）";
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -5438,17 +4899,20 @@ public sealed partial class MainWindow : Window
         ApiAssetListQuery query,
         CancellationToken cancellationToken = default)
     {
-        if (_api is null)
+        var api = _api;
+        if (api is null)
         {
             return [];
         }
 
         const int pageSize = 100;
+        var terms = (query.Search ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (terms.Length > 1) query = query with { Search = terms.MaxBy(term => term.Length) };
         var assets = new List<ApiAsset>();
         for (var pageNumber = 1; ; pageNumber++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var page = await _api.ListAssetsAsync(query with
+            var page = await api.ListAssetsAsync(query with
             {
                 Page = pageNumber,
                 PageSize = pageSize
@@ -5456,7 +4920,11 @@ public sealed partial class MainWindow : Window
             assets.AddRange(page.Items);
             if (page.Items.Count == 0 || assets.Count >= page.Total)
             {
-                return assets;
+                return terms.Length < 2 ? assets : assets.Where(asset => terms.All(term =>
+                    asset.Name.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    asset.OriginalFileName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    asset.Notes?.Contains(term, StringComparison.OrdinalIgnoreCase) == true ||
+                    asset.Tags.Any(tag => tag.Contains(term, StringComparison.OrdinalIgnoreCase)))).ToArray();
             }
         }
     }
@@ -5494,9 +4962,9 @@ public sealed partial class MainWindow : Window
         if (!_profileShowsLuts)
         {
             foreach (var asset in _profileAssetSource.Where(asset =>
-                         _profileAssetCategory is null || asset.Category == _profileAssetCategory))
+                         _profileAssetCategory is null || (_profileAssetCategory is ApiAssetCategory.Bgm or ApiAssetCategory.SoundEffect ? asset.Category is ApiAssetCategory.Bgm or ApiAssetCategory.SoundEffect : asset.Category == _profileAssetCategory)))
             {
-                ProfileAssets.Add(new CloudAssetCardViewModel(asset));
+                ProfileAssets.Add(new CloudAssetCardViewModel(asset, BuildCloudAssetFolderPath(asset)));
             }
         }
 
@@ -5519,7 +4987,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        CommitHoverDetailSelection();
+        CancelPendingHover();
         SelectCloudAsset(asset);
         NavigateTo("shared");
     }
@@ -5536,183 +5004,6 @@ public sealed partial class MainWindow : Window
         return true;
     }
 
-    private void SharedUploadDropTarget_OnDragOver(object? sender, DragEventArgs eventArgs)
-    {
-        CancelSharedDropTargetDeactivation();
-        var dropped = SnapshotDroppedPaths(eventArgs);
-        var paths = dropped.Files;
-        var supportedCount = paths.Count(IsSupportedCloudUploadPath);
-        var canUpload = _currentUser is not null && HasCurrentUserPermission("assets.upload");
-        var hasPendingFileTransfer = paths.Length + dropped.Folders.Length == 0 && ContainsFileTransfer(eventArgs);
-        var acceptsDrop = canUpload &&
-                          (supportedCount > 0 || dropped.Folders.Length > 0 || hasPendingFileTransfer);
-        eventArgs.DragEffects = acceptsDrop
-            ? DragDropEffects.Copy
-            : DragDropEffects.None;
-        if (_currentUser is null)
-        {
-            UiLocalization.SetText(CloudSummaryText, "请先登录，再拖拽上传素材。");
-        }
-        else if (!canUpload)
-        {
-            UiLocalization.SetText(CloudSummaryText, "当前账号的上传权限已锁闭。");
-        }
-        else if (paths.Length > 0 && supportedCount == 0)
-        {
-            UiLocalization.SetText(CloudSummaryText, "拖入内容中没有支持的素材或 .cube LUT 文件。");
-        }
-        else if (dropped.Folders.Length > 0)
-        {
-            UiLocalization.SetText(
-                CloudSummaryText,
-                "释放鼠标上传 {0:N0} 个完整文件夹到当前云端目录",
-                dropped.Folders.Length);
-        }
-        else if (supportedCount > 0)
-        {
-            UiLocalization.SetText(
-                CloudSummaryText,
-                "释放鼠标上传 {0:N0} 个文件",
-                supportedCount);
-        }
-        else if (hasPendingFileTransfer)
-        {
-            UiLocalization.SetText(CloudSummaryText, "释放鼠标后检查并上传文件");
-        }
-
-        SharedUploadDropTarget.Classes.Set("dragActive", acceptsDrop);
-
-        eventArgs.Handled = true;
-    }
-
-    private void SharedUploadDropTarget_OnDragLeave(object? sender, DragEventArgs eventArgs)
-    {
-        ScheduleSharedDropTargetDeactivation();
-        eventArgs.Handled = true;
-    }
-
-    private void SharedUploadDropTarget_OnDrop(object? sender, DragEventArgs eventArgs)
-    {
-        var dropped = SnapshotDroppedPaths(eventArgs);
-        var containedFileTransfer = ContainsFileTransfer(eventArgs);
-        var targetFolderId = _selectedCloudFolderId;
-        var paths = dropped.Files
-            .Where(IsSupportedCloudUploadPath)
-            .ToArray();
-        var folders = dropped.Folders.Where(Directory.Exists).ToArray();
-        CancelSharedDropTargetDeactivation();
-        SharedUploadDropTarget.Classes.Set("dragActive", false);
-        eventArgs.Handled = true;
-        if (_currentUser is null || !HasCurrentUserPermission("assets.upload"))
-        {
-            eventArgs.DragEffects = DragDropEffects.None;
-            RestoreSharedSummary();
-            return;
-        }
-
-        if (paths.Length == 0 && folders.Length == 0)
-        {
-            eventArgs.DragEffects = DragDropEffects.None;
-            if (dropped.Files.Length > 0)
-            {
-                UiLocalization.SetText(CloudSummaryText, "拖入内容中没有支持的素材或 .cube LUT 文件。");
-            }
-            else if (containedFileTransfer)
-            {
-                eventArgs.DragEffects = DragDropEffects.Copy;
-                UiLocalization.SetText(CloudSummaryText, "正在读取拖入的文件...");
-                var pendingTransfer = eventArgs.DataTransfer;
-                Dispatcher.UIThread.Post(
-                    () => _ = ResolvePendingCloudDropAsync(pendingTransfer, targetFolderId),
-                    DispatcherPriority.Background);
-            }
-            else
-            {
-                RestoreSharedSummary();
-            }
-            return;
-        }
-
-        eventArgs.DragEffects = DragDropEffects.Copy;
-        UiLocalization.SetText(CloudSummaryText, "正在准备拖拽上传...");
-        var pathSnapshot = paths.ToArray();
-        var folderSnapshot = folders.ToArray();
-        Dispatcher.UIThread.Post(
-            () => _ = folderSnapshot.Length > 0
-                ? PrepareCloudFolderUploadSafelyAsync(folderSnapshot, pathSnapshot, targetFolderId)
-                : PrepareDroppedCloudUploadSafelyAsync(pathSnapshot, targetFolderId),
-            DispatcherPriority.Background);
-    }
-
-    private async Task ResolvePendingCloudDropAsync(
-        IDataTransfer dataTransfer,
-        Guid? targetFolderId)
-    {
-        for (var attempt = 0; attempt < 4; attempt++)
-        {
-            if (attempt > 0)
-            {
-                await Task.Delay(60 * attempt);
-            }
-
-            var dropped = SnapshotDroppedPaths(dataTransfer);
-            var paths = dropped.Files.Where(IsSupportedCloudUploadPath).ToArray();
-            var folders = dropped.Folders.Where(Directory.Exists).ToArray();
-            if (paths.Length == 0 && folders.Length == 0)
-            {
-                continue;
-            }
-
-            if (folders.Length > 0)
-            {
-                await PrepareCloudFolderUploadSafelyAsync(folders, paths, targetFolderId);
-            }
-            else
-            {
-                await PrepareDroppedCloudUploadSafelyAsync(paths, targetFolderId);
-            }
-            return;
-        }
-
-        UiLocalization.SetText(
-            CloudSummaryText,
-            "未能读取拖入的文件，请重新拖入或使用“上传素材”按钮。");
-    }
-
-    private void CancelSharedDropTargetDeactivation()
-    {
-        Interlocked.Exchange(ref _sharedUploadDragLeaveCancellation, null)?.Cancel();
-    }
-
-    private void ScheduleSharedDropTargetDeactivation()
-    {
-        var cancellation = new CancellationTokenSource();
-        Interlocked.Exchange(ref _sharedUploadDragLeaveCancellation, cancellation)?.Cancel();
-        _ = DeactivateSharedDropTargetAfterDelayAsync(cancellation);
-    }
-
-    private async Task DeactivateSharedDropTargetAfterDelayAsync(CancellationTokenSource cancellation)
-    {
-        try
-        {
-            await Task.Delay(140, cancellation.Token);
-            if (_shutdownStarted)
-            {
-                return;
-            }
-
-            SharedUploadDropTarget.Classes.Set("dragActive", false);
-            RestoreSharedSummary();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            Interlocked.CompareExchange(ref _sharedUploadDragLeaveCancellation, null, cancellation);
-            cancellation.Dispose();
-        }
-    }
 
     private async Task PrepareDroppedCloudUploadSafelyAsync(
         IReadOnlyList<string> paths,
@@ -5762,12 +5053,17 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            UiLocalization.SetText(CloudSummaryText, "共 {0:N0} 个素材", _cloudAssets.Count);
+            CloudSummaryText.Text = _directory is { HasMore: true } dir ? $"已加载 {_cloudAssets.Count:N0} / {dir.Result.Total:N0} 个素材" : $"共 {_cloudAssets.Count:N0} 个素材";
         }
     }
 
     private async void ChooseCloudUpload_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
+        CloudUploadMenu.Flyout?.Hide();
+        CloseToolbarFlyouts();
+        var target = _selectedCloudFolderId;
+        var owner = _currentUser?.Id;
+        var api = _api;
         if (_currentUser is null)
         {
             ConnectServer_OnClick(sender, eventArgs);
@@ -5781,10 +5077,12 @@ public sealed partial class MainWindow : Window
                 () => StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
                 {
                     Title = UiLocalization.Text("选择要上传的素材"),
+                    FileTypeFilter = _cloudCategoryFilterIndex == 5
+                        ? [new FilePickerFileType("LUT") { Patterns = ["*.cube"] }] : null,
                     AllowMultiple = true
                 }),
                 CloudSummaryText);
-            if (files is null)
+            if (files is null || owner != _currentUser?.Id || api != _api)
             {
                 return;
             }
@@ -5793,7 +5091,7 @@ public sealed partial class MainWindow : Window
                 .Select(file => file.Path.LocalPath)
                 .Where(path => !string.IsNullOrWhiteSpace(path))
                 .Cast<string>()
-                .ToArray());
+                .ToArray(), target);
         }
         catch (Exception exception)
         {
@@ -5804,6 +5102,10 @@ public sealed partial class MainWindow : Window
 
     private async void ChooseCloudFolderUpload_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
+        CloudUploadMenu.Flyout?.Hide();
+        var target = _selectedCloudFolderId;
+        var owner = _currentUser?.Id;
+        var api = _api;
         if (_currentUser is null)
         {
             ConnectServer_OnClick(sender, eventArgs);
@@ -5818,7 +5120,7 @@ public sealed partial class MainWindow : Window
                 AllowMultiple = true
             }),
             CloudSummaryText);
-        if (folders is null)
+        if (folders is null || owner != _currentUser?.Id || api != _api)
         {
             return;
         }
@@ -5829,7 +5131,7 @@ public sealed partial class MainWindow : Window
                 .Cast<string>()
                 .ToArray(),
             [],
-            _selectedCloudFolderId);
+            target);
     }
 
     private async void UploadLocalFolderToCloud_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -5900,12 +5202,17 @@ public sealed partial class MainWindow : Window
             }
 
             var availableTags = await _cloudTagLibraryService.ListAsync();
+            await RefreshCloudFoldersAsync();
             var options = await new UploadOptionsWindow(
                     allMedia,
                     availableTags: availableTags.Select(tag => tag.Name).ToArray(),
                     createTagAsync: HasCurrentUserPermission("assets.tags")
                         ? CreateCloudTagFromPickerAsync
-                        : null)
+                        : null, folders: _cloudFolders, initialFolderId: targetFolderId,
+                    createFolderAsync: CanCreateCloudFolder() ? CreateCloudFolderFromPickerAsync : null,
+                    folderPaths: roots.SelectMany(root => root.RelativeDirectories
+                        .Select(path => Path.Combine(root.Name, path)).Prepend(root.Name)).ToArray(),
+                    skipped: skipped)
                 .ShowDialog<UploadBatchOptions?>(this);
             if (options is null)
             {
@@ -5913,49 +5220,24 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            targetFolderId = options.TargetFolderId;
             var canonicalTags = await _cloudTagLibraryService.EnsureAsync(options.Tags);
             options = options with { Tags = canonicalTags };
             var workingFolders = _cloudFolders.ToList();
-            var total = default(CloudMediaBatchUploadResult);
+            var uploadTargets = new Dictionary<string, Guid?>(LocalPathComparer);
             foreach (var root in roots)
             {
-                var rootFolderId = await EnsureCloudFolderAsync(
-                    workingFolders,
-                    targetFolderId,
-                    root.Name);
-                var destinations = new Dictionary<string, Guid?>(LocalPathComparer)
-                {
-                    [string.Empty] = rootFolderId
-                };
-                foreach (var relativeDirectory in root.RelativeDirectories
-                             .OrderBy(RelativePathDepth)
-                             .ThenBy(path => path, LocalPathComparer))
+                var rootFolderId = await EnsureCloudFolderAsync(workingFolders, targetFolderId, root.Name);
+                var destinations = new Dictionary<string, Guid?>(LocalPathComparer) { [string.Empty] = rootFolderId };
+                foreach (var relativeDirectory in root.RelativeDirectories.OrderBy(path => path.Count(c => c == Path.DirectorySeparatorChar || c == '/')).ThenBy(path => path, LocalPathComparer))
                 {
                     var parentRelative = NormalizeRelativePath(Path.GetDirectoryName(relativeDirectory));
-                    var parentId = destinations[parentRelative];
-                    destinations[relativeDirectory] = await EnsureCloudFolderAsync(
-                        workingFolders,
-                        parentId,
-                        Path.GetFileName(relativeDirectory));
+                    destinations[relativeDirectory] = await EnsureCloudFolderAsync(workingFolders, destinations[parentRelative], Path.GetFileName(relativeDirectory));
                 }
-
-                foreach (var group in root.MediaFiles.GroupBy(file => file.RelativeDirectory, LocalPathComparer))
-                {
-                    var result = await UploadCloudFilesAsync(
-                        group.Select(file => file.FullPath).ToArray(),
-                        options,
-                        destinations[group.Key]);
-                    total = AddCloudUploadResults(total, result);
-                }
+                foreach (var file in root.MediaFiles) uploadTargets[file.FullPath] = destinations[file.RelativeDirectory];
             }
-
-            if (looseMedia.Length > 0)
-            {
-                total = AddCloudUploadResults(
-                    total,
-                    await UploadCloudFilesAsync(looseMedia, options, targetFolderId));
-            }
-
+            foreach (var path in looseMedia) uploadTargets[path] = targetFolderId;
+            var total = await UploadCloudFilesAsync(allMedia, options, targetFolderId, uploadTargets);
             await RefreshCloudFoldersAsync();
             await RefreshCloudAssetsAsync();
             UiLocalization.SetText(
@@ -5966,6 +5248,7 @@ public sealed partial class MainWindow : Window
                 total.Failed,
                 skipped,
                 total.DerivativeWarnings);
+            if (total.Cancelled > 0) CloudSummaryText.Text += $" 已取消 {total.Cancelled} 个。";
     }
 
     private async Task<Guid> EnsureCloudFolderAsync(
@@ -5988,12 +5271,19 @@ public sealed partial class MainWindow : Window
     private static CloudFolderUploadRoot SnapshotCloudUploadFolder(string folderPath)
     {
         var rootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folderPath));
-        var directories = Directory.EnumerateDirectories(rootPath, "*", SearchOption.AllDirectories)
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = false,
+            ReturnSpecialDirectories = false,
+            AttributesToSkip = MediaFileDiscovery.ExcludedAttributes
+        };
+        var directories = Directory.EnumerateDirectories(rootPath, "*", options)
             .Select(path => NormalizeRelativePath(Path.GetRelativePath(rootPath, path)))
             .Where(path => path.Length > 0)
             .Distinct(LocalPathComparer)
             .ToArray();
-        var files = Directory.EnumerateFiles(rootPath, "*", SearchOption.AllDirectories).ToArray();
+        var files = Directory.EnumerateFiles(rootPath, "*", options).ToArray();
         var mediaFiles = files
             .Where(path => MediaExtensionClassifier.TryClassify(path, out _))
             .Select(path => new CloudFolderUploadFile(
@@ -6073,12 +5363,14 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            await RefreshCloudFoldersAsync();
             options = await new UploadOptionsWindow(
                     supportedMedia,
                     availableTags: availableTags.Select(tag => tag.Name).ToArray(),
                     createTagAsync: HasCurrentUserPermission("assets.tags")
                         ? CreateCloudTagFromPickerAsync
-                        : null)
+                        : null, folders: _cloudFolders, initialFolderId: targetFolderId,
+                    createFolderAsync: CanCreateCloudFolder() ? CreateCloudFolderFromPickerAsync : null)
                 .ShowDialog<UploadBatchOptions?>(this);
             if (options is null)
             {
@@ -6095,10 +5387,10 @@ public sealed partial class MainWindow : Window
                 mediaResult = await UploadCloudFilesAsync(
                     supportedMedia,
                     options with { Tags = canonicalTags },
-                    targetFolderId);
+                    options.TargetFolderId);
             }
 
-            var lutResult = await UploadCloudLutsAsync(supportedLuts);
+            var lutResult = mediaResult.Cancelled > 0 ? default : await UploadCloudLutsAsync(supportedLuts);
             await RefreshCloudAssetsAsync();
             ReportCloudUploadResult(mediaResult, lutResult, supportedMedia.Length > 0, supportedLuts.Length > 0);
         }
@@ -6111,13 +5403,14 @@ public sealed partial class MainWindow : Window
     private async Task<CloudMediaBatchUploadResult> UploadCloudFilesAsync(
         IReadOnlyList<string> paths,
         UploadBatchOptions options,
-        Guid? targetFolderId)
+        Guid? targetFolderId, IReadOnlyDictionary<string, Guid?>? targets = null)
     {
         if (_transferService is null)
         {
             return default;
         }
 
+        if (options.EditBeforeUpload) return await RunEditedUploadBatchAsync(paths, options, targetFolderId, targets);
         EmptyTransfersText.IsVisible = false;
         var succeeded = 0;
         var skipped = 0;
@@ -6128,18 +5421,18 @@ public sealed partial class MainWindow : Window
             MediaExtensionClassifier.TryClassify(path, out var mediaType);
             var category = mediaType switch
             {
-                LocalMediaType.Audio => options.AudioCategory,
+                LocalMediaType.Audio => ResolveAudioUploadCategory(),
                 LocalMediaType.Image => ApiAssetCategory.Image,
                 LocalMediaType.Video => ApiAssetCategory.Video,
                 _ => throw new ArgumentOutOfRangeException()
             };
-            return QueueUpload(path, category, options.Notes, options.Tags, targetFolderId);
+            return QueueUpload(path, category, options.Notes, options.Tags, targets is not null && targets.TryGetValue(path, out var folder) ? folder : targetFolderId);
         }).ToArray();
         foreach (var job in jobs)
         {
             try
             {
-                var result = await job.Work;
+                var result = await AwaitTransferAttemptAsync(job);
                 if (result.Duplicate) skipped++;
                 else succeeded++;
                 if (result.PreviewWarning) derivativeWarnings++;
@@ -6166,6 +5459,7 @@ public sealed partial class MainWindow : Window
                 media.Skipped,
                 media.Failed,
                 media.DerivativeWarnings);
+            if (media.Cancelled > 0) CloudSummaryText.Text += $" 已取消 {media.Cancelled} 个。";
             return;
         }
 
@@ -6224,7 +5518,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static void ApplyTransferProgress(TransferItemViewModel item, CloudTransferProgress progress)
+    private static void ApplyTransferProgress(TransferItemViewModel item, CloudTransferProgress progress, bool upload)
     {
         var ratio = progress.TotalBytes <= 0
             ? 0
@@ -6237,49 +5531,16 @@ public sealed partial class MainWindow : Window
                 break;
             case CloudTransferStage.Uploading:
                 item.Status = "正在上传";
-                item.Progress = 20 + ratio * 0.8;
+                item.Progress = 20 + ratio * 0.7;
                 break;
             case CloudTransferStage.Downloading:
                 item.Status = "正在下载";
-                item.Progress = ratio;
+                item.Progress = Math.Min(99, ratio);
                 break;
             case CloudTransferStage.Completed:
-                item.Status = "已完成";
-                item.Progress = 100;
+                item.Status = upload ? "原件已上传，正在准备预览" : "正在确认下载结果";
+                item.Progress = upload ? 90 : 99;
                 break;
-        }
-    }
-
-    private void CloudAssetCard_OnPointerPressed(object? sender, PointerPressedEventArgs eventArgs)
-    {
-        if (sender is not Border { DataContext: CloudAssetCardViewModel asset })
-        {
-            return;
-        }
-
-        if (OriginatesFromCheckBox(eventArgs))
-        {
-            eventArgs.Handled = true;
-            ResetPendingDragGesture();
-            return;
-        }
-
-        SelectCloudAsset(asset);
-        if (eventArgs.GetCurrentPoint(this).Properties.IsLeftButtonPressed &&
-            _settings.SingleClickPreviewEnabled &&
-            asset.Asset.HasOriginal &&
-            (asset.Asset.Category is ApiAssetCategory.Bgm or ApiAssetCategory.SoundEffect or ApiAssetCategory.Video ||
-             asset.Asset.Category == ApiAssetCategory.Image && IsAnimatedImage(asset.Asset.Extension)))
-        {
-            ObserveNavigationTask(BeginSelectedCloudPreviewAsync(asset), "start-single-click-cloud-preview");
-        }
-        else
-        {
-            ObserveNavigationTask(StopDetailPreviewAsync(savePosition: true), "stop-selected-cloud-preview");
-        }
-        if (eventArgs.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
-        {
-            BeginDragGesture(eventArgs.GetPosition(this));
         }
     }
 
@@ -6309,7 +5570,7 @@ public sealed partial class MainWindow : Window
         }
 
         var currentPosition = eventArgs.GetPosition(this);
-        if (Math.Abs(currentPosition.X - dragStart.X) < 4 && Math.Abs(currentPosition.Y - dragStart.Y) < 4)
+        if (!FileDragService.PastThreshold(dragStart,currentPosition))
         {
             return;
         }
@@ -6323,7 +5584,7 @@ public sealed partial class MainWindow : Window
         try
         {
             _dragStart = null;
-            await DragCloudAssetAsync(eventArgs, asset, gestureVersion);
+            await DragCloudAssetAsync(eventArgs, _pressedCard as CloudAssetCardViewModel ?? asset, gestureVersion);
         }
         finally
         {
@@ -6341,24 +5602,7 @@ public sealed partial class MainWindow : Window
             var assets = asset.IsSelected
                 ? VisibleCloudAssets.Where(item => item.IsSelected).Select(item => item.Asset).ToArray()
                 : [asset.Asset];
-            if (assets.Any(item => !item.HasOriginal))
-            {
-                throw new InvalidOperationException(UiLocalization.Text("所选素材中有原文件尚未上传完成的项目。"));
-            }
-
-            var downloadDirectory = await PersistentCloudDragDirectoryAsync();
-            var paths = new List<string>(assets.Length);
-            foreach (var item in assets)
-            {
-                var path = await EnsureCloudAssetDownloadedAsync(item, downloadDirectory);
-                if (path is null)
-                {
-                    throw new IOException(UiLocalization.Text("无法准备云端素材文件。"));
-                }
-
-                paths.Add(path);
-            }
-
+            var paths = await PrepareCloudFilesAsync(assets);
             _activeCloudDragPaths = paths.ToArray();
             _activeCloudDragAssets = assets;
             try
@@ -6383,172 +5627,6 @@ public sealed partial class MainWindow : Window
         {
             UiLocalization.SetText(CloudSummaryText, "下载失败：{0}", UserMessage(exception));
         }
-    }
-
-    private async Task<string> PersistentCloudDragDirectoryAsync()
-    {
-        if (_settings.DownloadToDefaultDirectory &&
-            !string.IsNullOrWhiteSpace(_settings.PersistentDownloadDirectory) &&
-            Directory.Exists(_settings.PersistentDownloadDirectory))
-        {
-            return _settings.PersistentDownloadDirectory;
-        }
-
-        var selectedDirectory = await ChooseDownloadDirectoryAsync(
-            UiLocalization.Text("首次拖出云端素材前选择素材默认保存目录"));
-        if (selectedDirectory is null)
-        {
-            throw new OperationCanceledException();
-        }
-
-        _settings = _settings with { PersistentDownloadDirectory = selectedDirectory };
-        DownloadDirectoryText.Text = selectedDirectory;
-        await SaveSettingsAsync();
-        return selectedDirectory;
-    }
-
-    private async Task<string?> ResolveCloudPreviewPathAsync(
-        ApiAsset asset,
-        bool allowOriginalDownload,
-        CancellationToken cancellationToken = default)
-    {
-        if (_cloudDerivativeService is not null &&
-            asset.Category is ApiAssetCategory.Bgm or ApiAssetCategory.SoundEffect or ApiAssetCategory.Video)
-        {
-            try
-            {
-                var proxyPath = await _cloudDerivativeService.GetCachedDerivativeAsync(
-                    asset,
-                    AssetDerivativeKind.Proxy,
-                    cancellationToken);
-                if (proxyPath is not null)
-                {
-                    return proxyPath;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch when (allowOriginalDownload)
-            {
-                // A damaged or temporarily unreachable proxy may fall back to the verified original.
-            }
-        }
-
-        if (_transferService is not null)
-        {
-            var existing = await _transferService.FindDownloadedAsync(
-                asset,
-                cancellationToken: cancellationToken);
-            if (existing is not null)
-            {
-                return existing.FullPath;
-            }
-        }
-
-        return allowOriginalDownload
-            ? await EnsureCloudAssetDownloadedAsync(asset, cancellationToken: cancellationToken)
-            : null;
-    }
-
-    private async Task<string?> EnsureCloudAssetDownloadedAsync(
-        ApiAsset asset,
-        string? operationDirectory = null,
-        CancellationToken cancellationToken = default)
-    {
-        if (_transferService is null)
-        {
-            return null;
-        }
-
-        var existing = await _transferService.FindDownloadedAsync(
-            asset,
-            cancellationToken: cancellationToken);
-        if (existing is not null &&
-            (string.IsNullOrWhiteSpace(operationDirectory) ||
-             LocalPathComparer.Equals(
-                 Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetDirectoryName(existing.FullPath)!)),
-                 Path.TrimEndingDirectorySeparator(Path.GetFullPath(operationDirectory)))))
-        {
-            return existing.FullPath;
-        }
-
-        if (!asset.HasOriginal)
-        {
-            throw new InvalidOperationException(UiLocalization.Text("素材原文件尚未上传完成。"));
-        }
-
-        var targetDirectory = operationDirectory;
-        cancellationToken.ThrowIfCancellationRequested();
-        if (string.IsNullOrWhiteSpace(targetDirectory) && _settings.DownloadToDefaultDirectory)
-        {
-            if (string.IsNullOrWhiteSpace(_settings.PersistentDownloadDirectory))
-            {
-                var selectedDirectory = await ChooseDownloadDirectoryAsync(
-                    UiLocalization.Text("首次下载前选择素材默认保存目录"));
-                if (selectedDirectory is null)
-                {
-                    throw new OperationCanceledException();
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-
-                _settings = _settings with { PersistentDownloadDirectory = selectedDirectory };
-                DownloadDirectoryText.Text = selectedDirectory;
-                await SaveSettingsAsync();
-            }
-
-            targetDirectory = _settings.PersistentDownloadDirectory;
-        }
-        else if (string.IsNullOrWhiteSpace(targetDirectory))
-        {
-            targetDirectory = await ChooseDownloadDirectoryAsync(
-                UiLocalization.Text("选择本次下载的保存目录"));
-            if (targetDirectory is null)
-            {
-                throw new OperationCanceledException();
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-        }
-
-        ArgumentException.ThrowIfNullOrWhiteSpace(targetDirectory);
-
-        var job = StartTransfer(new TransferTaskRecord(Guid.NewGuid(), _api!.BaseAddress.AbsoluteUri,
-            _currentUser!.Id, asset.OriginalFileName, false) { Asset = asset, TargetDirectory = targetDirectory });
-        using var registration = cancellationToken.Register(job.Control.Cancel);
-        return (await job.Work).Path;
-    }
-
-    private async Task<string?> ChooseDownloadDirectoryAsync(string title)
-    {
-        var destinationWindow = new CloudDownloadDestinationWindow(
-            LocalFolderNodes,
-            _settings.DownloadToDefaultDirectory)
-        {
-            Title = UiLocalization.Text(title)
-        };
-        var destination = await destinationWindow.ShowDialog<CloudDownloadDestination?>(this);
-        if (destination is null)
-        {
-            return null;
-        }
-
-        _settings = _settings with
-        {
-            PersistentDownloadDirectory = destination.SetAsDefault
-                ? destination.DirectoryPath
-                : _settings.PersistentDownloadDirectory,
-            DownloadToDefaultDirectory = destination.UseDefaultForFuture
-        };
-        if (destination.SetAsDefault)
-        {
-            DownloadDirectoryText.Text = destination.DirectoryPath;
-        }
-
-        await SaveSettingsAsync();
-        return destination.DirectoryPath;
     }
 
     private async void UploadAvatar_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -6714,6 +5792,7 @@ public sealed partial class MainWindow : Window
             _currentUserAvatarBitmap = bitmap;
             CurrentUserAvatarImage.Source = bitmap;
             CurrentUserAvatarImage.IsVisible = true;
+            UpdateAccountVisuals();
             CurrentUserInitial.IsVisible = false;
         }
         catch
@@ -6730,6 +5809,7 @@ public sealed partial class MainWindow : Window
         CurrentUserAvatarImage.Source = null;
         CurrentUserAvatarImage.IsVisible = false;
         CurrentUserInitial.IsVisible = true;
+        UpdateAccountVisuals();
         DeferredUiResourceDisposer.Dispose(_currentUserAvatarBitmap);
         _currentUserAvatarBitmap = null;
     }
@@ -6744,6 +5824,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (!await DwellAsync(card, asset.IsAudio ? 120 : 175) || LocalHoverToggle.IsChecked != true ||
+            !ReferenceEquals(asset, card.DataContext)) return;
         if (CanUsePlaybackPreview(asset.MediaType, asset.FullPath))
         {
             CloseLocalImagePreview();
@@ -6756,25 +5838,30 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        await ShowHoverImageAsync(card, asset.Id, asset.Name, _ => Task.FromResult<string?>(asset.FullPath));
+    }
+
+    private async Task ShowHoverImageAsync(Border card, Guid id, string name, Func<CancellationToken, Task<string?>> resolve)
+    {
         CloseLocalImagePreview();
-        _hoveredLocalAssetId = asset.Id;
+        _hoveredLocalAssetId = id;
         var generation = ++_localHoverPreviewGeneration;
         var cancellation = new CancellationTokenSource();
         Interlocked.Exchange(ref _localHoverPreviewCancellation, cancellation)?.Cancel();
         try
         {
-            var thumbnail = await _mediaThumbnailService.GetOrCreateAsync(
-                asset.FullPath,
-                maximumEdge: 960,
-                cancellation.Token);
+            var path = await resolve(cancellation.Token);
+            if (path == null || cancellation.IsCancellationRequested) return;
+            var thumbnail = await Task.Run(() => _mediaThumbnailService.GetOrCreateAsync(
+                path, maximumEdge: 960, cancellation.Token), cancellation.Token);
             if (thumbnail is null || cancellation.IsCancellationRequested ||
                 generation != _localHoverPreviewGeneration ||
-                _hoveredLocalAssetId != asset.Id || !card.IsPointerOver || _isDragging)
+                _hoveredLocalAssetId != id || !card.IsPointerOver || _isDragging)
             {
                 return;
             }
 
-            var bitmap = new Bitmap(thumbnail.CachePath);
+            var bitmap = await Task.Run(() => new Bitmap(thumbnail.CachePath), cancellation.Token);
             if (generation != _localHoverPreviewGeneration || !card.IsPointerOver || _isDragging)
             {
                 bitmap.Dispose();
@@ -6783,7 +5870,7 @@ public sealed partial class MainWindow : Window
 
             _localHoverPreviewBitmap = bitmap;
             LocalImagePreviewImage.Source = bitmap;
-            LocalImagePreviewName.Text = asset.Name;
+            LocalImagePreviewName.Text = name;
             LocalImagePreviewPopup.PlacementTarget = card;
             LocalImagePreviewPopup.IsOpen = true;
         }
@@ -6814,6 +5901,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (sender == _hoverRow) CancelPendingHover();
         if (_hoveredLocalAssetId == asset.Id)
         {
             CloseLocalImagePreview();
@@ -6821,47 +5909,7 @@ public sealed partial class MainWindow : Window
 
         var key = $"local:{asset.Id:N}";
         await EndHoverPreviewAsync(key);
-        CommitHoverDetailSelection(key);
-    }
 
-    private void AssetCard_OnPointerPressed(object? sender, PointerPressedEventArgs eventArgs)
-    {
-        if (sender is not Border { DataContext: AssetCardViewModel asset })
-        {
-            return;
-        }
-
-        if (OriginatesFromCheckBox(eventArgs))
-        {
-            eventArgs.Handled = true;
-            ResetPendingDragGesture();
-            return;
-        }
-
-        CloseLocalImagePreview();
-        CommitHoverDetailSelection();
-        SelectLocalAsset(asset);
-        if (eventArgs.GetCurrentPoint(this).Properties.IsLeftButtonPressed &&
-            _settings.SingleClickPreviewEnabled &&
-            asset.IsAvailable &&
-            CanUsePlaybackPreview(asset.MediaType, asset.FullPath))
-        {
-            ObserveNavigationTask(BeginSelectedLocalPreviewAsync(asset), "start-single-click-local-preview");
-        }
-        else
-        {
-            ObserveNavigationTask(StopDetailPreviewAsync(savePosition: true), "stop-selected-local-preview");
-        }
-
-        if (eventArgs.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
-        {
-            BeginDragGesture(eventArgs.GetPosition(this), asset.FullPath);
-        }
-    }
-
-    private void AssetCard_OnPointerReleased(object? sender, PointerReleasedEventArgs eventArgs)
-    {
-        ResetPendingDragGesture();
     }
 
     private void LocalAsset_OnContextRequested(
@@ -6877,7 +5925,7 @@ public sealed partial class MainWindow : Window
         target.ContextMenu?.Close();
         var menu = CreateLocalAssetContextMenu(asset);
         target.ContextMenu = menu;
-        menu.Open(target);
+        OpenBoundedAssetMenu(menu, target, eventArgs);
         eventArgs.Handled = true;
     }
 
@@ -6927,6 +5975,7 @@ public sealed partial class MainWindow : Window
         }
 
         var gestureVersion = Volatile.Read(ref _dragGestureVersion);
+        asset = _pressedCard as AssetCardViewModel ?? asset;
         var preparedFile = PreparedDragFile(asset.FullPath);
         if (!TryBeginDragStartOperation())
         {
@@ -6965,6 +6014,7 @@ public sealed partial class MainWindow : Window
 
     private void SelectLocalAsset(AssetCardViewModel asset)
     {
+        _searchDetailSelection=false;
         ClearDetailSelectionState();
         _selectedLocalAsset = asset;
         _selectedCloudAsset = null;
@@ -6992,14 +6042,7 @@ public sealed partial class MainWindow : Window
         {
             DetailTags.Text = string.Join("、", asset.Tags);
         }
-        UiLocalization.SetText(
-            DetailStatus,
-            asset.Availability switch
-            {
-                LocalAssetAvailability.Available => "可用",
-                LocalAssetAvailability.OfflineStorage => "磁盘离线",
-                _ => "暂不可用"
-            });
+        DetailStatus.Text = asset.StatusLabel;
         DetailNotes.Text = "-";
         UiLocalization.SetText(DetailMarkerSummary, "正在读取标记...");
         EditTagsButton.IsEnabled = true;
@@ -7014,11 +6057,13 @@ public sealed partial class MainWindow : Window
         DetailPlaybackControls.IsVisible = asset.IsAvailable &&
                                            CanUsePlaybackPreview(asset.MediaType, asset.FullPath);
         BeginLocalDetailArtworkLoad(asset);
-        _ = RefreshSelectedMarkerSummaryAsync(asset.Id);
+        if (_detailWindow?.IsVisible == true) _ = RefreshSelectedMarkerSummaryAsync(asset.Id);
+        UpdateSelectionActions();
     }
 
     private void SelectCloudAsset(CloudAssetCardViewModel asset)
     {
+        _searchDetailSelection=false;
         ClearDetailSelectionState();
         _selectedCloudAsset = asset;
         _selectedLocalAsset = null;
@@ -7031,8 +6076,8 @@ public sealed partial class MainWindow : Window
             DetailMeta,
             asset.Asset.Category switch
             {
-                ApiAssetCategory.Bgm => "BGM  ·  {0}",
-                ApiAssetCategory.SoundEffect => "音效  ·  {0}",
+                ApiAssetCategory.Bgm => "音频  ·  {0}",
+                ApiAssetCategory.SoundEffect => "音频  ·  {0}",
                 ApiAssetCategory.Image => "图片  ·  {0}",
                 ApiAssetCategory.Video => "视频  ·  {0}",
                 _ => "素材  ·  {0}"
@@ -7079,7 +6124,8 @@ public sealed partial class MainWindow : Window
                                            asset.Asset.HasOriginal && asset.Asset.Category == ApiAssetCategory.Image &&
                                            IsAnimatedImage(asset.Asset.Extension);
         BeginCloudDetailArtworkLoad(asset);
-        _ = RefreshCloudMarkerSummaryAsync(asset.Asset);
+        if (_detailWindow?.IsVisible == true) _ = RefreshCloudMarkerSummaryAsync(asset.Asset);
+        UpdateSelectionActions();
     }
 
     private void ClearDetailSelectionState()
@@ -7098,7 +6144,7 @@ public sealed partial class MainWindow : Window
     private void BeginLocalDetailArtworkLoad(AssetCardViewModel asset)
     {
         ResetDetailArtwork(asset.Thumbnail);
-        if (!asset.IsAvailable || asset.MediaType != LocalMediaType.Audio)
+        if (_detailWindow?.IsVisible != true || !asset.IsAvailable || asset.MediaType != LocalMediaType.Audio)
         {
             return;
         }
@@ -7115,7 +6161,7 @@ public sealed partial class MainWindow : Window
     private void BeginCloudDetailArtworkLoad(CloudAssetCardViewModel asset)
     {
         ResetDetailArtwork(asset.Thumbnail);
-        if (!asset.Asset.HasOriginal ||
+        if (_detailWindow?.IsVisible != true || !asset.Asset.HasOriginal ||
             asset.Asset.Category is not (ApiAssetCategory.Bgm or ApiAssetCategory.SoundEffect))
         {
             return;
@@ -7189,17 +6235,15 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var waveform = await _mediaThumbnailService.GetOrCreateWaveformAsync(
-                sourcePath,
-                maximumWidth: 960,
-                cancellationToken);
+            var waveform = await Task.Run(() => _mediaThumbnailService.GetOrCreateWaveformAsync(
+                sourcePath, 960, cancellationToken), cancellationToken);
             if (waveform is null || cancellationToken.IsCancellationRequested ||
                 generation != _detailArtworkGeneration || !isStillSelected())
             {
                 return;
             }
 
-            var bitmap = new Bitmap(waveform.CachePath);
+            var bitmap = await Task.Run(() => new Bitmap(waveform.CachePath), cancellationToken);
             if (generation != _detailArtworkGeneration || !isStillSelected())
             {
                 bitmap.Dispose();
@@ -7369,6 +6413,7 @@ public sealed partial class MainWindow : Window
 
                 _catalog = await _indexService.SetTagsAsync(selected.Id, result.Tags);
                 RefreshLocalAssetAfterTagChange(selected.Id);
+                OperationFeedback.Report(this,"本地素材标签已保存。",ToastSeverity.Success);
             }
             catch (Exception exception)
             {
@@ -7428,6 +6473,7 @@ public sealed partial class MainWindow : Window
 
             var updated = await _cloudTagLibraryService.AssignExistingAsync(cloud.Id, result.Tags);
             await RefreshCloudAssetAndReselectAsync(updated.Id);
+            OperationFeedback.Report(this,"云端素材标签已保存。",ToastSeverity.Success);
         }
         catch (Exception exception)
         {
@@ -7661,11 +6707,14 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        try { await RefreshCloudFoldersAsync(); }
+        catch (Exception error) { DetailStatus.Text = "无法读取云端目录：" + UserMessage(error);return; }
         var options = await new UploadOptionsWindow(
                 [selected.FullPath],
                 selected.Tags,
                 availableTags.Select(tag => tag.Name).ToArray(),
-                HasCurrentUserPermission("assets.tags") ? CreateCloudTagFromPickerAsync : null)
+                HasCurrentUserPermission("assets.tags") ? CreateCloudTagFromPickerAsync : null, _cloudFolders, targetFolderId,
+                CanCreateCloudFolder() ? CreateCloudFolderFromPickerAsync : null)
             .ShowDialog<UploadBatchOptions?>(this);
         if (options is null)
         {
@@ -7683,9 +6732,15 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        targetFolderId = options.TargetFolderId;
+        if (options.EditBeforeUpload)
+        {
+            await RunEditedUploadBatchAsync([selected.FullPath], options with { Tags = canonicalTags }, targetFolderId, null);
+            return;
+        }
         var category = selected.MediaType switch
         {
-            LocalMediaType.Audio => options.AudioCategory,
+            LocalMediaType.Audio => ResolveAudioUploadCategory(),
             LocalMediaType.Image => ApiAssetCategory.Image,
             LocalMediaType.Video => ApiAssetCategory.Video,
             _ => throw new ArgumentOutOfRangeException()
@@ -7846,6 +6901,7 @@ public sealed partial class MainWindow : Window
             {
                 SelectCloudAsset(updatedCard);
             }
+            OperationFeedback.Report(this,"素材名称和备注已保存。",ToastSeverity.Success);
         }
         catch (Exception exception)
         {
@@ -7860,6 +6916,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        var source = selected.Asset;
         var files = await RunNativePickerAsync(
             "replace-cloud-asset",
             () => StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
@@ -7882,7 +6939,7 @@ public sealed partial class MainWindow : Window
         ReplaceCloudAssetButton.IsEnabled = false;
         try
         {
-            var result = await QueueReplacement(path, selected.Asset).Work;
+            var result = await QueueReplacement(path, source).Work;
             var updated = result.Asset!;
             await RefreshCloudAssetsAsync();
             var refreshed = VisibleCloudAssets.FirstOrDefault(asset => asset.Id == updated.Id);
@@ -7916,29 +6973,20 @@ public sealed partial class MainWindow : Window
 
         var confirmed = await new MessageDialogWindow(
                 "将素材移至回收站",
-                UiLocalization.Format("“{0}”将在个人回收站保留 15 天。", selected.Name),
+                UiLocalization.Format("“{0}”将移至个人回收站，保留期限以团队设置为准。", selected.Name),
                 "确认移入",
                 "取消")
             .ShowDialog<bool>(this);
         if (!confirmed)
         {
+            OperationFeedback.Report(this,"已取消移入回收站。",ToastSeverity.Warning);
             return;
         }
 
-        try
-        {
-            await _api.RecycleAssetAsync(selected.Id);
-            CloseDetail_OnClick(null, new RoutedEventArgs());
-            await RefreshCloudAssetsAsync();
-            if (_displayedProfileUserId is not null)
-            {
-                await RefreshDisplayedProfileAssetsAsync();
-            }
-        }
-        catch (Exception exception)
-        {
-            UiLocalization.SetText(DetailStatus, "删除失败：{0}", UserMessage(exception));
-        }
+        await CompleteCloudMutationAsync(()=>_api.RecycleAssetAsync(selected.Id),async()=>{
+            CloseDetail_OnClick(null,new RoutedEventArgs());await RefreshCloudAssetsAsync();
+            if(_displayedProfileUserId is not null)await RefreshDisplayedProfileAssetsAsync();
+        },"素材已移至回收站。","移至回收站失败");
     }
 
     private static void OpenFileInManager(string fullPath)
@@ -8069,6 +7117,8 @@ public sealed partial class MainWindow : Window
 
     private void ResetPendingDragGesture()
     {
+        _pressedCard = null;
+        _collapseOnRelease = false;
         Interlocked.Increment(ref _dragGestureVersion);
         _dragStart = null;
         _preparedDragPath = null;
@@ -8116,9 +7166,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            return await StorageProvider
-                .TryGetFileFromPathAsync(new Uri(Path.GetFullPath(fullPath)))
-                .WaitAsync(cancellationToken);
+            return await FileDragService.ResolveAsync(this,fullPath,cancellationToken);
         }
         catch (Exception exception)
         {
@@ -8243,11 +7291,7 @@ public sealed partial class MainWindow : Window
             return false;
         }
 
-        var data = new DataTransfer();
-        foreach (var file in files)
-        {
-            data.Add(DataTransferItem.CreateFile(file));
-        }
+        var data = FileDragService.CreateData(files);
         _isDragging = true;
         if (Interlocked.CompareExchange(ref _systemDragActive, 1, 0) != 0)
         {
@@ -8256,7 +7300,7 @@ public sealed partial class MainWindow : Window
         }
         try
         {
-            await DragDrop.DoDragDropAsync(eventArgs, data, DragDropEffects.Copy);
+            await FileDragService.RunAsync(eventArgs, data);
             return true;
         }
         finally
@@ -8273,9 +7317,11 @@ public sealed partial class MainWindow : Window
 
     private void CloseDetail_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
-        DiscardHoverDetailSelection();
+        CancelPendingHover();
+        _rangeAnchor = _keyboardEnd = null;
         _ = StopDetailPreviewAsync(savePosition: true);
         ClearDetailSelectionState();
+        _searchDetailSelection = false;
         _selectedLocalAsset = null;
         _selectedCloudAsset = null;
         ClearDetailArtwork();
@@ -8298,6 +7344,8 @@ public sealed partial class MainWindow : Window
         DownloadCloudAssetButton.IsEnabled = false;
         SetCloudAssetOwnerActions(null);
         UiLocalization.SetContent(DragAssetButton, "在编辑器中打开");
+        _isDetailSidebarExpanded = false;
+        UpdateDetailSidebarLayout(_activePage is "local" or "shared");
     }
 
     private static string? EmptyToNull(string? value) =>
@@ -8340,11 +7388,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await SaveSettingsAsync();
-            UiLocalization.SetText(
-                ThemeColorStatusText,
-                _settings.FollowSystemAccent
-                    ? "强调色正在跟随系统；可随时编辑自定义颜色"
-                    : "正在使用自定义强调色");
+            UiLocalization.SetText(ThemeColorStatusText, "");
         }
         catch (Exception exception)
         {
@@ -8536,7 +7580,7 @@ public sealed partial class MainWindow : Window
         {
             _settings = original;
             ApplyTheme(_settings.Theme);
-            UiLocalization.SetText(ThemeColorStatusText, "已取消，颜色未保存");
+            UiLocalization.SetText(ThemeColorStatusText, "");
             return;
         }
 
@@ -8555,7 +7599,7 @@ public sealed partial class MainWindow : Window
             }
             ApplyTheme(_settings.Theme);
             await SaveSettingsAsync();
-            UiLocalization.SetText(ThemeColorStatusText, "自定义颜色已保存");
+            UiLocalization.SetText(ThemeColorStatusText, "");
         }
         catch (Exception exception)
         {
@@ -8578,9 +7622,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await SaveSettingsAsync();
-            UiLocalization.SetText(
-                ThemeColorStatusText,
-                _settings.ReduceMotion ? "已减少界面动画" : "已恢复界面过渡动画");
+            UiLocalization.SetText(ThemeColorStatusText, "");
         }
         catch (Exception exception)
         {
@@ -8592,6 +7634,9 @@ public sealed partial class MainWindow : Window
     {
         if (LocalHoverToggle.IsChecked != true)
         {
+            CancelPendingHover();
+            if (_hoverCard is AssetCardViewModel && _detailPreviewMode == DetailPreviewMode.Hover)
+                await StopDetailPreviewAsync(true);
             CloseLocalImagePreview();
         }
 
@@ -8694,6 +7739,7 @@ public sealed partial class MainWindow : Window
         AccentSourcePicker.SelectedIndex = _settings.FollowSystemAccent ? 0 : 1;
         LanguagePicker.SelectedIndex = _settings.Language == UiLanguage.English ? 1 : 0;
         UiLocalization.Apply(this, _settings.Language);
+        if (_detailWindow is not null) UiLocalization.Apply(_detailWindow, _settings.Language);
         LocalHoverToggle.IsChecked = _settings.LocalHoverPreviewEnabled;
         CloudHoverToggle.IsChecked = _settings.CloudHoverPreviewEnabled;
         SingleClickPreviewToggle.IsChecked = _settings.SingleClickPreviewEnabled;
@@ -8747,6 +7793,7 @@ public sealed partial class MainWindow : Window
             : UiLanguage.ChineseSimplified;
         _settings = _settings with { Language = language };
         UiLocalization.Apply(this, language);
+        if (_detailWindow is not null) UiLocalization.Apply(_detailWindow, language);
         UpdateTrayLocalization();
         try
         {
@@ -8842,7 +7889,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await _settingsStore.SaveAsync(_settings);
-            UiLocalization.SetText(CloseBehaviorStatusText, "关闭与托盘设置已保存");
+            UiLocalization.SetText(CloseBehaviorStatusText, "");
         }
         catch (Exception exception)
         {
@@ -9049,6 +8096,7 @@ public sealed partial class MainWindow : Window
 
     private async Task CheckForUpdatesAsync(bool showUpToDateMessage)
     {
+        if (LocalTestProfile.Enabled) { ClientUpdateStatusText.Text = "隔离测试发行不连接正式更新源。"; return; }
         if (_updateService is null || _isCheckingForUpdates || _shutdownStarted)
         {
             return;
@@ -9168,7 +8216,8 @@ public sealed partial class MainWindow : Window
 
     private void RefreshMainWindowLocalization()
     {
-        SetSidebarExpanded(_isSidebarExpanded);
+        UpdateToolbarSelection();
+        UpdateLocalBreadcrumb();
         UpdateLocalFolderSidebarLayout();
         UpdateServerAddressVisibilityUi();
         UpdateTrayLocalization();

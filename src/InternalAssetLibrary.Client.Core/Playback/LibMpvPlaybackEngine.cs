@@ -164,22 +164,9 @@ public sealed class LibMpvPlaybackEngine : IPlaybackEngine
 
     public PlaybackEngineAvailability Availability { get; }
 
-    public PlaybackEngineState State
-    {
-        get
-        {
-            lock (_sync)
-            {
-                if (_disposed || !_initialized)
-                {
-                    return _state;
-                }
-
-                _state = QueryState(_state.Status, _state.Error);
-                return _state;
-            }
-        }
-    }
+    // The UI polls this property. Querying native properties here blocks its Dispatcher
+    // behind decoder startup; immutable snapshots are refreshed by the existing event pump.
+    public PlaybackEngineState State => Volatile.Read(ref _state);
 
     public event EventHandler<PlaybackEngineStateChangedEventArgs>? StateChanged;
 
@@ -453,6 +440,9 @@ public sealed class LibMpvPlaybackEngine : IPlaybackEngine
         lock (_sync)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_currentLutVideoFilter == videoFilter &&
+                (!_initialized || IsLutFilterReadbackMatch(readbackToken, _native.GetPropertyString(_player, "vf"))))
+                return Task.CompletedTask;
             _currentLutVideoFilter = videoFilter;
             _currentLutReadbackToken = readbackToken;
             if (!_initialized)
@@ -609,6 +599,11 @@ public sealed class LibMpvPlaybackEngine : IPlaybackEngine
             switch (mediaEvent.EventId)
             {
                 case MpvEventId.None:
+                    lock (_sync)
+                    {
+                        if (!_disposed && _initialized && _state.Status is PlaybackStatus.Playing or PlaybackStatus.Paused)
+                            _state = QueryState(_state.Status, _state.Error);
+                    }
                     break;
                 case MpvEventId.StartFile:
                     UpdateStateAndRaise(PlaybackStatus.Loading, null);

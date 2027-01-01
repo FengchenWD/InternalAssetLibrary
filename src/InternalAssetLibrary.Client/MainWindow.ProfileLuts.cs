@@ -50,7 +50,7 @@ public sealed partial class MainWindow
     {
         var assetTotal = _profileAssetCountSnapshot.Values.Sum();
         UiLocalization.SetContent(ProfileAllCount, "全部  {0:N0}", assetTotal);
-        ProfileBgmCount.Content = $"BGM  {Count("bgm"):N0}";
+        ProfileBgmCount.Content = $"音频  {Count("bgm") + Count("sound-effect"):N0}";
         UiLocalization.SetContent(ProfileSoundCount, "音效  {0:N0}", Count("sound-effect"));
         UiLocalization.SetContent(ProfileImageCount, "图片  {0:N0}", Count("image"));
         UiLocalization.SetContent(ProfileVideoCount, "视频  {0:N0}", Count("video"));

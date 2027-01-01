@@ -79,7 +79,7 @@ public sealed partial class LoginWindow : Window
         _savedAccounts.AddRange(savedAccounts ?? []);
         var items = RefreshSavedAccounts();
         LoginHeadingText.Text = UiLocalization.Text(currentUserId.HasValue ? "切换账号" : "连接团队素材库");
-        Title = UiLocalization.Text(currentUserId.HasValue ? "切换账号" : "登录云汀素材管理工具");
+        Title = UiLocalization.Text(currentUserId.HasValue ? "切换账号" : "登录汀五素材管理器");
 
         var suggested = items.FirstOrDefault(item => !item.IsCurrent) ?? items.FirstOrDefault();
         if (suggested is not null)
@@ -158,7 +158,7 @@ public sealed partial class LoginWindow : Window
             if (string.IsNullOrEmpty(password))
             {
                 SetRememberChoices(rememberAccount: true, rememberPassword: false);
-                LoginStatusText.Text = UiLocalization.Text("系统凭据中没有这个账号的密码，请重新输入。");
+                LoginStatusText.Text = UiLocalization.Text(LocalTestProfile.Enabled ? "隔离加密存储中没有这个账号的密码，请重新输入并保存。" : "系统凭据中没有这个账号的密码，请重新输入。");
                 PasswordBox.Focus();
                 return;
             }
@@ -316,7 +316,7 @@ public sealed partial class LoginWindow : Window
 
     private void LoginField_OnKeyDown(object? sender, KeyEventArgs eventArgs)
     {
-        if (eventArgs.Key == Key.Enter)
+        if (ShortcutRuntime.Matches("dialog.confirm",eventArgs))
         {
             Login_OnClick(sender, new RoutedEventArgs());
             eventArgs.Handled = true;

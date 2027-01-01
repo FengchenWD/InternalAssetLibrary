@@ -45,7 +45,7 @@ internal static class Program
                 return 2;
             }
 
-            using var coordinator = new SingleInstanceCoordinator("FengchenWD.InternalAssetLibrary");
+            using var coordinator = new SingleInstanceCoordinator(LocalTestProfile.Enabled ? "FengchenWD.InternalAssetLibrary.Phase4.Round1.Test" : "FengchenWD.InternalAssetLibrary");
             if (!coordinator.TryBecomePrimary())
             {
                 var forwarded = coordinator.ForwardAsync(startupRequest, TimeSpan.FromSeconds(5))

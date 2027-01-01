@@ -37,11 +37,11 @@ internal static class UiLocalizationSourceSelfTests
                 $"Missing English mappings for fixed XAML text: {string.Join(" | ", missing)}");
         }
 
-        Equal("Yunting Asset Management Tool", mappings["云汀素材管理工具"]);
+        Equal("Tingwu Asset Manager", mappings["汀五素材管理器"]);
         Equal("Language", mappings["界面语言"]);
         Equal("Player", mappings["播放器"]);
         Equal("Team markers", mappings["团队标记"]);
-        Equal("Shared team LUTs", mappings["团队云端 LUT"]);
+        Equal("Team LUTs", mappings["团队 LUT"]);
         True(mappings.All(pair =>
             !string.IsNullOrWhiteSpace(pair.Value) &&
             (string.Equals(pair.Key, "English", StringComparison.Ordinal) ||

@@ -1,0 +1,124 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="using:InternalAssetLibrary.Client.Controls"
+        xmlns:chrome="clr-namespace:Avalonia.Controls.Chrome;assembly=Avalonia.Controls">
+  <!-- Keep Avalonia's native NC hit testing, resize frame and caption lifecycle. -->
+  <Styles.Resources>
+    <ControlTheme x:Key="YuntingCaptionButton" TargetType="Button">
+      <Setter Property="Width" Value="42" />
+      <Setter Property="Height" Value="36" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="0" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <ContentPresenter Name="PART_ContentPresenter" Background="Transparent"
+                            Content="{TemplateBinding Content}" HorizontalContentAlignment="Center"
+                            VerticalContentAlignment="Center" />
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:pointerover /template/ ContentPresenter, ^:focus-visible /template/ ContentPresenter"><Setter Property="Background" Value="{DynamicResource SurfaceRaisedBrush}" /></Style>
+      <Style Selector="^:pressed /template/ ContentPresenter"><Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" /></Style>
+      <Style Selector="^.close:pointerover /template/ ContentPresenter"><Setter Property="Background" Value="#C42B1C" /></Style>
+      <Style Selector="^.close:pressed /template/ ContentPresenter"><Setter Property="Background" Value="#A82319" /></Style>
+      <Style Selector="^.pinned"><Setter Property="Foreground" Value="{DynamicResource AccentBrush}" /></Style>
+      <Style Selector="^.pinned /template/ ContentPresenter"><Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" /></Style>
+    </ControlTheme>
+    <ControlTheme x:Key="{x:Type chrome:CaptionButtons}" TargetType="chrome:CaptionButtons">
+      <Setter Property="Template">
+        <ControlTemplate>
+          <StackPanel Orientation="Horizontal" Spacing="0">
+            <controls:WindowPinButton Theme="{StaticResource YuntingCaptionButton}"
+                                      Win32Properties.NonClientHitTestResult="Client" />
+            <Button Name="PART_MinimizeButton" Theme="{StaticResource YuntingCaptionButton}"
+                    IsVisible="{Binding $parent[Window].CanMinimize}" ToolTip.Tip="最小化" AutomationProperties.Name="最小化"
+                    Win32Properties.NonClientHitTestResult="MinButton">
+              <PathIcon Width="10" Height="10" Data="M0,5 L10,5 L10,6 L0,6 Z" />
+            </Button>
+            <Button Name="PART_RestoreButton" Theme="{StaticResource YuntingCaptionButton}"
+                    IsVisible="{Binding $parent[Window].CanMaximize}" ToolTip.Tip="最大化／还原" AutomationProperties.Name="最大化／还原"
+                    Win32Properties.NonClientHitTestResult="MaxButton">
+              <PathIcon Name="MaximizeGlyph" Width="10" Height="10" Data="M0,0 L10,0 L10,10 L0,10 Z M1,1 L1,9 L9,9 L9,1 Z" />
+            </Button>
+            <Button Name="PART_CloseButton" Classes="close" Theme="{StaticResource YuntingCaptionButton}"
+                    ToolTip.Tip="关闭" AutomationProperties.Name="关闭" Win32Properties.NonClientHitTestResult="Close">
+              <PathIcon Width="10" Height="10" Data="M0,1 L1,0 L5,4 L9,0 L10,1 L6,5 L10,9 L9,10 L5,6 L1,10 L0,9 L4,5 Z" />
+            </Button>
+          </StackPanel>
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:maximized /template/ PathIcon#MaximizeGlyph">
+        <Setter Property="Data" Value="M2,0 L10,0 L10,8 L8,8 L8,10 L0,10 L0,2 L2,2 Z M3,1 L3,2 L8,2 L8,7 L9,7 L9,1 Z M1,3 L1,9 L7,9 L7,3 Z" />
+      </Style>
+    </ControlTheme>
+    <ControlTheme x:Key="{x:Type chrome:TitleBar}" TargetType="chrome:TitleBar">
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="Background" Value="{DynamicResource NavigationBrush}" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Grid Background="{TemplateBinding Background}" ColumnDefinitions="*,Auto" Win32Properties.NonClientHitTestResult="Caption">
+            <Grid Margin="12,0,12,0" ColumnDefinitions="24,*" IsHitTestVisible="False">
+              <Image Width="18" Height="18" Source="avares://InternalAssetLibrary.Client/Assets/internal-asset-library-rounded-32.png" />
+              <TextBlock Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center" FontSize="12" FontWeight="Normal"
+                         Text="{Binding $parent[Window].Title}" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource PrimaryTextBrush}" />
+            </Grid>
+            <chrome:CaptionButtons Name="PART_CaptionButtons" Grid.Column="1" Win32Properties.NonClientHitTestResult="Client" />
+          </Grid>
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:fullscreen"><Setter Property="IsVisible" Value="False" /></Style>
+    </ControlTheme>
+  </Styles.Resources>
+  <Style Selector="Window">
+    <Setter Property="ExtendClientAreaToDecorationsHint" Value="True" />
+    <Setter Property="ExtendClientAreaChromeHints" Value="PreferSystemChrome" />
+    <Setter Property="ExtendClientAreaTitleBarHeightHint" Value="36" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Panel>
+          <Border Name="PART_TransparencyFallback" IsHitTestVisible="False" />
+          <Border Background="{TemplateBinding Background}" IsHitTestVisible="False" />
+          <VisualLayerManager>
+            <Grid RowDefinitions="Auto,*">
+              <chrome:TitleBar />
+              <Border Grid.Row="1" Margin="{TemplateBinding OffScreenMargin}" Padding="{TemplateBinding Padding}">
+                <ContentPresenter Name="PART_ContentPresenter" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                                  HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+              </Border>
+            <controls:ToastHost Grid.RowSpan="2" ZIndex="3000" />
+            </Grid>
+          </VisualLayerManager>
+        </Panel>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+  <Style Selector="Window[CanResize=False], Window[ShowInTaskbar=False]">
+    <Setter Property="CanMinimize" Value="False" />
+  </Style>
+  <Style Selector="Window.yunting-tray-menu">
+    <Setter Property="ExtendClientAreaToDecorationsHint" Value="False" />
+    <Setter Property="ExtendClientAreaTitleBarHeightHint" Value="0" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1" CornerRadius="8" Padding="4" ClipToBounds="True">
+          <ContentPresenter Name="PART_ContentPresenter" Content="{TemplateBinding Content}" />
+        </Border>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+  <Style Selector="Window.yunting-tray-menu MenuFlyoutPresenter">
+    <Setter Property="MinWidth" Value="172" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="Window.yunting-tray-menu MenuItem">
+    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="Padding" Value="10,6" />
+    <Setter Property="CornerRadius" Value="5" />
+  </Style>
+</Styles>

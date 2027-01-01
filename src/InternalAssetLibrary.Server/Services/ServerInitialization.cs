@@ -89,7 +89,8 @@ internal sealed class DevelopmentDataCleanupService(
     ObjectDeletionOutbox objectDeletions,
     ILibraryChangeNotifier changes,
     IConfiguration configuration,
-    ILogger<DevelopmentDataCleanupService> logger) : BackgroundService
+    ILogger<DevelopmentDataCleanupService> logger,
+    MigrationProtection? protection = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -103,6 +104,8 @@ internal sealed class DevelopmentDataCleanupService(
 
     private async Task CleanupAsync(CancellationToken cancellationToken)
     {
+        var policy = protection ?? new MigrationProtection(configuration);
+        if (!policy.BusinessTasksEnabled) return;
         try
         {
             var now = DateTimeOffset.UtcNow;
@@ -119,13 +122,13 @@ internal sealed class DevelopmentDataCleanupService(
 
                 foreach (var asset in state.Assets)
                 {
-                    var expiredVersions = asset.PreviousVersions.Where(version => version.PurgeAfter <= now).ToList();
+                    var expiredVersions = asset.PreviousVersions.Where(version => version.PurgeAfter <= now && policy.AllowsAutomaticCleanup(version.PurgeAfter)).ToList();
                     keys.AddRange(expiredVersions.Where(version => version.HasOriginal).Select(version => version.ObjectKey));
-                    asset.PreviousVersions.RemoveAll(version => version.PurgeAfter <= now);
+                    asset.PreviousVersions.RemoveAll(version => expiredVersions.Contains(version));
                 }
 
                 var expired = state.Assets.Where(asset =>
-                    asset.State == AssetState.Recycled && asset.PurgeAfter <= now).ToList();
+                    asset.State == AssetState.Recycled && asset.PurgeAfter <= now && policy.AllowsAutomaticCleanup(asset.PurgeAfter)).ToList();
                 var expiredAssets = new List<ExpiredAssetChange>(expired.Count);
                 foreach (var asset in expired)
                 {
@@ -151,7 +154,7 @@ internal sealed class DevelopmentDataCleanupService(
                 }
 
                 var expiredLuts = state.TeamLuts.Where(lut =>
-                    lut.State == TeamLutState.Recycled && lut.PurgeAfter <= now).ToList();
+                    lut.State == TeamLutState.Recycled && lut.PurgeAfter <= now && policy.AllowsAutomaticCleanup(lut.PurgeAfter)).ToList();
                 foreach (var lut in expiredLuts)
                 {
                     if (lut.HasContent)

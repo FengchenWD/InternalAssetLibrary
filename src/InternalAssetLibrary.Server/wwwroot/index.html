@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>内部共享素材库</title>
-  <link rel="stylesheet" href="/styles.css">
+  <title>汀五素材管理器</title>
+  <link rel="stylesheet" href="/styles.css?v=3.0.0">
 </head>
 <body>
   <div class="ambient" aria-hidden="true"></div>
@@ -13,9 +13,9 @@
   <main id="loginView" class="login-shell">
     <section class="login-panel">
       <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
-      <p class="eyebrow">TEAM ASSET DESK</p>
-      <h1>内部共享素材库</h1>
-      <p class="muted">使用管理员分配的团队账号登录</p>
+      
+      <h1>汀五素材管理器</h1>
+      
       <form id="loginForm" class="stack-form">
         <label>用户名或邮箱<input id="loginIdentifier" autocomplete="username" maxlength="254" required></label>
         <label>密码<input id="loginPassword" type="password" autocomplete="current-password" maxlength="128" required></label>
@@ -29,7 +29,7 @@
     <aside class="sidebar">
       <header class="side-brand">
         <div class="brand-mark compact" aria-hidden="true"><span></span><span></span><span></span></div>
-        <div><strong>内部共享素材库</strong><small>Asset Desk</small></div>
+        <div><strong>汀五素材管理器</strong><small>Tingwu Asset Manager</small></div>
       </header>
       <nav id="mainNav" aria-label="主导航">
         <button data-view="overview" class="active"><span class="nav-icon">⌂</span>概览</button>
@@ -40,7 +40,6 @@
       </nav>
       <footer class="side-footer">
         <div id="sideIdentity" class="identity"></div>
-        <a class="legal-footer" href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">赣ICP备2026021846号-1</a>
         <button id="logoutButton" class="ghost wide">退出登录</button>
       </footer>
     </aside>
@@ -48,7 +47,7 @@
     <main class="workspace">
       <header class="topbar">
         <div>
-          <p id="viewEyebrow" class="eyebrow">WORKSPACE</p>
+          
           <h2 id="viewTitle">概览</h2>
         </div>
         <div class="top-actions">
@@ -66,11 +65,11 @@
         </div>
         <div class="split-band">
           <section>
-            <div class="section-heading"><div><p class="eyebrow">RECENT</p><h3>最近素材</h3></div><button data-go="assets" class="text-button">查看全部</button></div>
+            <div class="section-heading"><div><h3>最近素材</h3></div><button data-go="assets" class="text-button">查看全部</button></div>
             <div id="recentAssets" class="compact-list"></div>
           </section>
           <section>
-            <div class="section-heading"><div><p class="eyebrow">TEAM</p><h3>最近成员</h3></div><button data-go="users" class="text-button">成员列表</button></div>
+            <div class="section-heading"><div><h3>最近成员</h3></div><button data-go="users" class="text-button">成员列表</button></div>
             <div id="recentUsers" class="compact-list"></div>
           </section>
         </div>
@@ -88,7 +87,7 @@
         <div class="filter-row">
           <label class="search-field"><span>⌕</span><input id="assetSearch" placeholder="搜索名称、文件名、标签或备注"></label>
           <select id="assetCategory" aria-label="素材大类">
-            <option value="">全部大类</option><option value="bgm">BGM</option><option value="sound-effect">音效</option><option value="image">图片</option><option value="video">视频</option>
+            <option value="">全部大类</option><option value="audio">音频</option><option value="image">图片</option><option value="video">视频</option>
           </select>
           <select id="assetSort" aria-label="排序">
             <option value="uploadedAt-desc">最新上传</option><option value="uploadedAt-asc">最早上传</option><option value="name-asc" selected>名称 A-Z</option><option value="name-desc">名称 Z-A</option><option value="size-desc">文件从大到小</option><option value="size-asc">文件从小到大</option>
@@ -98,12 +97,22 @@
           <table><thead><tr><th>素材</th><th>大类</th><th>标签</th><th>上传者</th><th>大小</th><th>时间</th><th class="align-right">操作</th></tr></thead><tbody id="assetRows"></tbody></table>
           <div id="assetEmpty" class="empty hidden">暂无符合条件的素材</div>
         </div>
+        <nav class="toolbar" aria-label="素材分页">
+          <button id="assetPrevious" data-list="asset" data-step="-1" disabled>上一页</button>
+          <span id="assetPageInfo" aria-live="polite"></span>
+          <button id="assetNext" data-list="asset" data-step="1" disabled>下一页</button>
+        </nav>
       </section>
 
       <section id="usersView" class="view">
         <div class="filter-row users-filter"><label class="search-field"><span>⌕</span><input id="userSearch" placeholder="搜索显示名称或用户名"></label></div>
         <div id="userGrid" class="user-grid"></div>
         <div id="userEmpty" class="empty hidden">没有找到成员</div>
+        <nav class="toolbar" aria-label="成员分页">
+          <button id="userPrevious" data-list="user" data-step="-1" disabled>上一页</button>
+          <span id="userPageInfo" aria-live="polite"></span>
+          <button id="userNext" data-list="user" data-step="1" disabled>下一页</button>
+        </nav>
       </section>
 
       <section id="profileView" class="view">
@@ -115,7 +124,7 @@
             <button id="removeAvatarButton" class="text-button">移除头像</button>
           </aside>
           <div class="profile-editor">
-            <div class="section-heading"><div><p class="eyebrow">PROFILE</p><h3>编辑个人资料</h3></div></div>
+            <div class="section-heading"><div><h3>编辑个人资料</h3></div></div>
             <form id="profileForm" class="form-grid">
               <label>显示名称<input id="profileDisplayName" maxlength="40"></label>
               <label>生日<input id="profileBirthday" type="date"></label>
@@ -148,28 +157,39 @@
           <button data-admin-tab="settings" role="tab">服务端设置</button>
         </div>
         <section id="adminUsersPanel" class="admin-panel">
-          <div class="toolbar"><div><p class="eyebrow">ACCESS CONTROL</p><h3>账号与权限</h3></div><button id="openUserDialog" class="primary">创建账号</button></div>
+          <div class="toolbar"><div><h3>账号与权限</h3></div><button id="openUserDialog" class="primary">创建账号</button></div>
           <div class="table-wrap"><table class="admin-user-table"><thead><tr><th>账号</th><th>角色与状态</th><th>权限</th><th>资料状态</th><th>创建时间</th><th class="align-right">操作</th></tr></thead><tbody id="adminUserRows"></tbody></table></div>
         </section>
         <section id="adminAssetsPanel" class="admin-panel hidden">
-          <div class="toolbar"><div><p class="eyebrow">SHARED ASSETS</p><h3>素材与回收站</h3></div><div class="segmented" id="adminAssetStateTabs"><button class="active" data-state="active">有效素材</button><button data-state="recycled">回收站</button></div></div>
-          <div class="table-wrap"><table><thead><tr><th>素材</th><th>分类</th><th>上传者</th><th>大小</th><th>状态时间</th><th class="align-right">操作</th></tr></thead><tbody id="adminAssetRows"></tbody></table><div id="adminAssetEmpty" class="empty hidden">暂无素材</div></div>
+          <div class="toolbar"><div><h3>素材与回收站</h3></div><label><input type="checkbox" id="adminIssuesOnly"> 仅看原件缺失、待上传或预览失败</label><div class="segmented" id="adminAssetStateTabs"><button class="active" data-state="active">有效素材</button><button data-state="recycled">回收站</button></div></div>
+          <div class="table-wrap"><table><thead><tr><th>素材</th><th>分类</th><th>上传者</th><th>大小</th><th>原件与预览</th><th>状态时间</th><th class="align-right">操作</th></tr></thead><tbody id="adminAssetRows"></tbody></table><div id="adminAssetEmpty" class="empty hidden">暂无素材</div></div>
+          <nav class="toolbar" aria-label="素材列表分页">
+            <button id="adminAssetPrevious" data-admin-page="assets" data-step="-1" disabled>上一页</button>
+            <span id="adminAssetPageInfo" aria-live="polite"></span>
+            <button id="adminAssetNext" data-admin-page="assets" data-step="1" disabled>下一页</button>
+          </nav>
         </section>
         <section id="adminLutsPanel" class="admin-panel hidden">
-          <div class="toolbar"><div><p class="eyebrow">TEAM LOOKS</p><h3>团队 LUT</h3></div><div class="segmented" id="adminLutStateTabs"><button class="active" data-state="active">有效 LUT</button><button data-state="recycled">回收站</button></div></div>
+          <div class="toolbar"><div><h3>团队 LUT</h3></div><div class="segmented" id="adminLutStateTabs"><button class="active" data-state="active">有效 LUT</button><button data-state="recycled">回收站</button></div></div>
           <div class="table-wrap"><table><thead><tr><th>名称</th><th>文件</th><th>上传者</th><th>大小</th><th>时间</th><th class="align-right">操作</th></tr></thead><tbody id="adminLutRows"></tbody></table><div id="adminLutEmpty" class="empty hidden">暂无 LUT</div></div>
+          <nav class="toolbar" aria-label="LUT 列表分页">
+            <button id="adminLutPrevious" data-admin-page="luts" data-step="-1" disabled>上一页</button>
+            <span id="adminLutPageInfo" aria-live="polite"></span>
+            <button id="adminLutNext" data-admin-page="luts" data-step="1" disabled>下一页</button>
+          </nav>
         </section>
         <section id="adminTagsPanel" class="admin-panel hidden">
-          <div class="toolbar"><div><p class="eyebrow">TAG CATALOG</p><h3>标签管理</h3></div></div>
+          <div class="toolbar"><div><h3>标签管理</h3></div></div>
           <form id="adminTagCreateForm" class="admin-inline-form admin-tag-form"><label>新标签<input id="adminTagName" maxlength="32" required></label><button class="primary" type="submit">创建标签</button></form>
           <div class="table-wrap"><table><thead><tr><th>标签</th><th>使用数量</th><th class="align-right">操作</th></tr></thead><tbody id="adminTagRows"></tbody></table><div id="adminTagEmpty" class="empty hidden">暂无标签</div></div>
         </section>
         <section id="adminAuditPanel" class="admin-panel hidden">
-          <div class="toolbar"><div><p class="eyebrow">AUDIT TRAIL</p><h3>最近审计记录</h3></div></div>
+          <div class="toolbar"><div><h3>最近审计记录</h3></div></div>
           <div class="table-wrap"><table><thead><tr><th>时间</th><th>操作</th><th>对象</th><th>对象 ID</th><th>详情</th></tr></thead><tbody id="adminAuditRows"></tbody></table></div>
         </section>
         <section id="adminSettingsPanel" class="admin-panel hidden">
-          <div class="toolbar"><div><p class="eyebrow">RUNTIME POLICY</p><h3>服务端可控设置</h3><p class="muted small">设置会保存到服务端状态并运行时生效。凭据、COS 密钥、密码和令牌不会显示在此页面。</p></div></div>
+          <div class="toolbar"><div><h3>服务端设置</h3></div></div>
+          <div class="library-health" id="libraryHealth" role="status"></div>
           <form id="adminSettingsForm" class="settings-form">
             <fieldset><legend>存储与上传限制</legend><div class="form-grid">
               <label>原文件总配额（GiB）<input id="settingQuotaGiB" type="number" min="1" max="102400" step="1" required></label>
@@ -218,20 +238,20 @@
 
   <dialog id="passwordRecommendationDialog" class="dialog">
     <form method="dialog" class="dialog-body">
-      <p class="eyebrow">ACCOUNT SECURITY</p>
+      
       <h3>密码安全建议</h3>
-      <p class="muted">首次登录成功。建议尽快在客户端个人资料中修改管理员提供的初始密码。</p>
+      <p class="muted">请在个人资料中修改初始密码。</p>
       <button class="primary wide" type="submit">知道了</button>
     </form>
   </dialog>
 
   <dialog id="assetDialog" class="dialog">
     <form id="assetForm" method="dialog" class="dialog-body wide-dialog">
-      <div class="dialog-heading"><div><p class="eyebrow">ASSET METADATA</p><h3>登记素材元数据</h3></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-heading"><div><h3>登记素材元数据</h3></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
       <label class="drop-zone" id="assetDropZone">选择或拖入文件<input id="assetFile" type="file" required></label>
       <div class="form-grid">
         <label>素材名称<input id="assetName" maxlength="200" required></label>
-        <label>大类<select id="assetCategoryInput" required><option value="">请选择</option><option value="bgm">BGM</option><option value="sound-effect">音效</option><option value="image">图片</option><option value="video">视频</option></select></label>
+        <label>大类<select id="assetCategoryInput" required><option value="">请选择</option><option value="bgm">音频</option><option value="image">图片</option><option value="video">视频</option></select></label>
         <label class="span-2">SHA-256<input id="assetContentHash" minlength="64" maxlength="64" pattern="[A-Fa-f0-9]{64}" required></label>
         <label class="span-2">标签<input id="assetTags" maxlength="500" placeholder="使用逗号分隔"></label>
         <label class="span-2">备注<textarea id="assetNotes" maxlength="2000" rows="3"></textarea></label>
@@ -243,7 +263,7 @@
 
   <dialog id="userDialog" class="dialog">
     <form id="userForm" method="dialog" class="dialog-body">
-      <div class="dialog-heading"><div><p class="eyebrow">NEW MEMBER</p><h3>创建团队账号</h3></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-heading"><div><h3>创建团队账号</h3></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
       <label>用户名<input id="newUsername" maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9._-]{2,31}" required></label>
       <label>显示名称<input id="newDisplayName" maxlength="40"></label>
       <label>初始密码<input id="newTemporaryPassword" type="password" minlength="8" maxlength="128" required></label>
@@ -255,7 +275,7 @@
 
   <dialog id="adminUserDialog" class="dialog admin-user-dialog">
     <div class="dialog-body wide-dialog">
-      <div class="dialog-heading"><div><p class="eyebrow">ACCOUNT CONTROL</p><h3 id="adminUserDialogTitle">管理账号</h3><p id="adminUserDialogMeta" class="muted small"></p></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-heading"><div><h3 id="adminUserDialogTitle">管理账号</h3><p id="adminUserDialogMeta" class="muted small"></p></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
 
       <section class="admin-user-section">
         <div class="section-copy"><h4>登录用户名</h4></div>
@@ -292,7 +312,7 @@
 
   <dialog id="userProfileDialog" class="dialog">
     <div class="dialog-body wide-dialog">
-      <div class="dialog-heading"><div><p class="eyebrow">MEMBER PROFILE</p><h3 id="userProfileTitle">成员资料</h3></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-heading"><div><h3 id="userProfileTitle">成员资料</h3></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
       <div id="userProfileContent"></div>
     </div>
   </dialog>
@@ -300,6 +320,6 @@
   <div id="toastRegion" class="toast-region" aria-live="polite"></div>
   <script src="/avatar-validation.js" defer></script>
   <script src="/admin-user-management.js" defer></script>
-  <script src="/app.js" defer></script>
+  <script src="/app.js?v=3.0.0" defer></script>
 </body>
 </html>

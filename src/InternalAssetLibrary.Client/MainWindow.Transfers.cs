@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using InternalAssetLibrary.Client.Core.Http;
+using InternalAssetLibrary.Client.Core.Downloads;
 using InternalAssetLibrary.Client.Core.Transfers;
 using InternalAssetLibrary.Client.Core.Lut;
 using InternalAssetLibrary.Contracts;
@@ -15,6 +16,19 @@ namespace InternalAssetLibrary.Client;
 
 public sealed partial class MainWindow
 {
+    private sealed class TransferProgress(Action<CloudTransferProgress> update) : IProgress<CloudTransferProgress>
+    {
+        private long _lastUpdate;
+        public void Report(CloudTransferProgress value)
+        {
+            var now = Environment.TickCount64;
+            if (value.Stage != CloudTransferStage.Completed && now - Interlocked.Read(ref _lastUpdate) < 100) return;
+            Interlocked.Exchange(ref _lastUpdate, now);
+            Dispatcher.UIThread.Post(() => update(value));
+        }
+    }
+
+    private readonly SemaphoreSlim _previewGenerationGate = new(1, 1);
     private readonly TransferTaskStore _transferTasksStore = new(AppPaths.TransferTasksFile);
     private readonly Dictionary<Guid, TransferExecution> _transferExecutions = [];
     private readonly Dictionary<string, JsonDirectUploadResumeStore> _accountResumeStores = [];
@@ -67,9 +81,12 @@ public sealed partial class MainWindow
         var derivatives = new InternalAssetLibrary.Client.Core.MediaAnalysis.CloudMediaDerivativeService(
             capturedApi, _mediaThumbnailService, AppPaths.CloudDerivativeCacheDirectory,
             ResolveRuntimePath("INTERNAL_ASSET_LIBRARY_FFMPEG", AppPaths.FfmpegPath));
-        var progress = new Progress<CloudTransferProgress>(value =>
+        var progress = new TransferProgress(value =>
         {
-            if (control.State == TransferTaskState.Running) ApplyTransferProgress(item, value);
+            if (control.State != TransferTaskState.Running) return;
+            ApplyTransferProgress(item, value, record.Upload);
+            if (!record.Upload && value.TotalBytes > 0)
+                ShowDownloadHint(job, $"下载 {Math.Min(99, 100d * value.BytesProcessed / value.TotalBytes):0}%");
         });
         UpdateTransferState(job);
         job.Work = control.RunAsync(async token =>
@@ -82,6 +99,7 @@ public sealed partial class MainWindow
                 var mapping = await service.DownloadToUserDirectoryAsync(job.Record.Asset!, job.Record.TargetDirectory!, progress, token);
                 return new TransferResult(mapping.FullPath);
             }
+            ApiAsset uploaded;
             await _cloudUploadTransferGate.WaitAsync(token);
             try
             {
@@ -101,7 +119,11 @@ public sealed partial class MainWindow
                         if (!hash.Equals(lut.Sha256, StringComparison.OrdinalIgnoreCase))
                         {
                             await using var input = File.OpenRead(info.FullName);
-                            lut = await capturedApi.UploadTeamLutReplacementAsync(lut.Id, info.Name, size, hash, input, token);
+                            if (record.ReplacementExpectedVersionId is not { } expectedLutVersion)
+                                throw new InvalidDataException("旧LUT换源任务缺少起始版本，请取消后重新发起。");
+                            if (lut.CurrentVersionId != expectedLutVersion)
+                                throw new InvalidDataException("LUT版本已变化，请刷新并重新核对后换源。");
+                            lut = await capturedApi.UploadTeamLutReplacementAsync(lut.Id, info.Name, size, hash, input, token, expectedLutVersion);
                         }
                         job.Record = job.Record with { Lut = lut };
                         return new TransferResult();
@@ -123,12 +145,15 @@ public sealed partial class MainWindow
                 if (job.Record.PreparedPath is null)
                 {
                     await Dispatcher.UIThread.InvokeAsync(() => item.Status = "正在准备上传文件");
-                    var prepared = await preprocessor.PrepareAsync(info.FullName, token);
+                    // Reviewed workflow exports already have their requested container/codec.
+                    // Do not normalize a FLAC/MKV/etc export to a differently named MP3/MP4.
+                    var prepared = WorkflowExportFiles.IsOwnedExport(Path.Combine(AppPaths.EditorDirectory,"workflows"),info.FullName)
+                        ? PreparedCloudUpload.Original(info.FullName)
+                        : await preprocessor.PrepareAsync(info.FullName, token);
                     job.Record = job.Record with { PreparedPath = prepared.UploadPath };
                     await SaveTransferCheckpointAsync(job, TransferTaskState.Running, null);
                 }
                 if (!File.Exists(job.Record.PreparedPath)) throw new FileNotFoundException("转码文件已丢失，请取消后重新上传。 ");
-                ApiAsset uploaded;
                 try
                 {
                     if (record.Kind == TransferTaskKind.Replacement && job.Record.Asset is null)
@@ -137,8 +162,12 @@ public sealed partial class MainWindow
                         var hash = Convert.ToHexString(await SHA256.HashDataAsync(input, token));
                         input.Position = 0;
                         var current = await capturedApi.GetAssetAsync(record.ReplacementAssetId!.Value, token);
+                        if (record.ReplacementExpectedVersionId is not { } expected)
+                            throw new InvalidDataException("旧换源任务缺少起始版本，请取消后重新发起。");
+                        if (current.CurrentVersionId != expected)
+                            throw new InvalidDataException("素材版本已变化，停止换源；请刷新核对后重新编辑。");
                         uploaded = current.ContentHash.Equals(hash, StringComparison.OrdinalIgnoreCase) ? current :
-                            await capturedApi.UploadAssetReplacementAsync(current.Id, Path.GetFileName(job.Record.PreparedPath), input.Length, hash, input, token);
+                            await capturedApi.UploadAssetReplacementAsync(current.Id, Path.GetFileName(job.Record.PreparedPath), input.Length, hash, input, token, expected);
                     }
                     else uploaded = job.Record.Asset ?? await service.UploadAsync(job.Record.PreparedPath, record.Category,
                         record.Notes, record.Tags, progress, token, record.FolderId);
@@ -147,12 +176,28 @@ public sealed partial class MainWindow
                 { return new TransferResult(Duplicate: true); }
                 job.Record = job.Record with { Asset = uploaded };
                 await SaveTransferCheckpointAsync(job, TransferTaskState.Running, null);
-                token.ThrowIfCancellationRequested();
-                await Dispatcher.UIThread.InvokeAsync(() => item.Status = "正在生成云端预览");
-                var warning = derivatives is null || (await derivatives.ProcessAfterOriginalUploadAsync(job.Record.PreparedPath, uploaded, token)).HasWarning;
-                return new TransferResult(Asset: uploaded, PreviewWarning: warning);
             }
             finally { _cloudUploadTransferGate.Release(); }
+
+            await Dispatcher.UIThread.InvokeAsync(() => item.Status = "原件已上传，等待预览");
+            await _previewGenerationGate.WaitAsync(token);
+            try
+            {
+                EnsureTransferAccount(job);
+                var current = await capturedApi.GetAssetAsync(uploaded.Id, token);
+                if (current.CurrentVersionId != uploaded.CurrentVersionId)
+                    throw new InvalidDataException("原件版本已变化，已停止生成旧预览，请取消该任务。");
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    item.Status = "原件已上传，正在生成云端预览";
+                    item.Progress = 90;
+                });
+                var result = await derivatives.ProcessAfterOriginalUploadAsync(job.Record.PreparedPath!, current, token);
+                if (result.HasWarning)
+                    throw new IOException("原件已上传，预览未完成。重试仅处理预览。");
+                return new TransferResult(Asset: current);
+            }
+            finally { _previewGenerationGate.Release(); }
         }, async () =>
         {
             EnsureTransferAccount(job);
@@ -204,9 +249,53 @@ public sealed partial class MainWindow
         }
     }
 
+    private TransferExecution? FailedDownload(ApiAsset asset) =>
+        _transferExecutions.Values.FirstOrDefault(task =>
+            !task.Record.Upload && task.Record.UserId == _currentUser?.Id &&
+            task.Record.ServerOrigin == _api?.BaseAddress.AbsoluteUri &&
+            task.Record.Asset?.Id == asset.Id && task.Record.Asset.CurrentVersionId == asset.CurrentVersionId &&
+            task.Control.State == TransferTaskState.Failed && !task.Control.CancelRequested);
+
+    private void ShowDownloadHint(TransferExecution job, string text)
+    {
+        if (!job.Record.Upload && job.Record.Asset is { } asset && job.Record.UserId == _currentUser?.Id &&
+            job.Record.ServerOrigin == _api?.BaseAddress.AbsoluteUri &&
+            _cloudCardCache.TryGetValue(asset.Id, out var entry) && entry.Source.CurrentVersionId == asset.CurrentVersionId)
+            entry.Card.SetTransferHint(text);
+    }
+
+    private static string DownloadHint(TransferExecution job) => job.Control.State switch
+    {
+        TransferTaskState.Queued => "排队中", TransferTaskState.Paused => "已暂停",
+        TransferTaskState.Failed => "下载失败", TransferTaskState.Running => "下载中",
+        TransferTaskState.Canceling => "正在取消", TransferTaskState.Completed => "可拖出", _ => ""
+    };
+
+    private async Task LoadDownloadHintsAsync(CloudAssetCardViewModel[] cards, CancellationToken token)
+    {
+        if (cards.Length == 0) return;
+        if (!HasCurrentUserPermission("assets.download"))
+        {
+            foreach (var card in cards) card.SetTransferHint("无下载权限");
+            return;
+        }
+        var keys = cards.Select(c => new DownloadAssetKey(c.Id, c.Asset.CurrentVersionId)).ToHashSet();
+        var paths = await Task.Run(() => _downloadRegistry.FindExistingAsync(keys, token), token);
+        token.ThrowIfCancellationRequested();
+        foreach (var card in cards)
+        {
+            var key = new DownloadAssetKey(card.Id, card.Asset.CurrentVersionId);
+            card.SetTransferHint(paths.ContainsKey(key) ? "可拖出" : "");
+        }
+        foreach (var job in _transferExecutions.Values)
+            if (!job.Record.Upload && job.Control.State is not (TransferTaskState.Completed or TransferTaskState.Canceled))
+                ShowDownloadHint(job, DownloadHint(job));
+    }
+
     private void UpdateTransferState(TransferExecution job)
     {
         job.Item.RefreshControl();
+        ShowDownloadHint(job, DownloadHint(job));
         job.Item.Status = job.Control.State switch
         {
             TransferTaskState.Queued => "等待中", TransferTaskState.Paused => "已暂停",
@@ -292,14 +381,14 @@ public sealed partial class MainWindow
         });
     }
 
-    private TransferExecution QueueLutUpload(string path, string? displayName = null, Guid? replacementId = null)
+    private TransferExecution QueueLutUpload(string path, string? displayName = null, Guid? replacementId = null, Guid? expectedVersionId = null)
     {
         var info = new FileInfo(path);
         return StartTransfer(new TransferTaskRecord(Guid.NewGuid(), _api!.BaseAddress.AbsoluteUri, _currentUser!.Id, info.Name, true)
         {
             Kind = TransferTaskKind.Lut, SourcePath = info.FullName,
             SourceSize = info.Length, SourceModifiedUtc = info.LastWriteTimeUtc,
-            LutDisplayName = displayName, ReplacementAssetId = replacementId
+            LutDisplayName = displayName, ReplacementAssetId = replacementId, ReplacementExpectedVersionId = expectedVersionId
         });
     }
 
@@ -309,9 +398,9 @@ public sealed partial class MainWindow
 
     private LutLibraryWindow CreateLutLibraryWindow(Guid? initialLutId = null) => new(
         _localLutLibrary, _api, _currentUser, initialLutId,
-        async (path, name, replacementId) =>
+        async (path, name, replacementId, expectedVersionId) =>
         {
-            var job = QueueLutUpload(path, name, replacementId);
+            var job = QueueLutUpload(path, name, replacementId, expectedVersionId);
             await job.Work;
             return job.Record.Lut!;
         },
@@ -328,7 +417,7 @@ public sealed partial class MainWindow
         var info = new FileInfo(path);
         return StartTransfer(new TransferTaskRecord(Guid.NewGuid(), _api!.BaseAddress.AbsoluteUri, _currentUser!.Id, info.Name, true)
         {
-            Kind = TransferTaskKind.Replacement, ReplacementAssetId = asset.Id, Category = asset.Category,
+            Kind = TransferTaskKind.Replacement, ReplacementAssetId = asset.Id, ReplacementExpectedVersionId = asset.CurrentVersionId, Category = asset.Category,
             SourcePath = info.FullName, SourceSize = info.Length, SourceModifiedUtc = info.LastWriteTimeUtc
         });
     }

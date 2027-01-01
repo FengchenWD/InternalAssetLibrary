@@ -27,6 +27,7 @@ public sealed record TransferTaskRecord(Guid Id, string ServerOrigin, Guid UserI
     public TeamLutSummary? Lut { get; init; }
     public string? LutDisplayName { get; init; }
     public Guid? ReplacementAssetId { get; init; }
+    public Guid? ReplacementExpectedVersionId { get; init; }
     public string? TargetFilePath { get; init; }
 }
 

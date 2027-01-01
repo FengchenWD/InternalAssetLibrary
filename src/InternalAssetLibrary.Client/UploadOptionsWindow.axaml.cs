@@ -7,13 +7,16 @@ using InternalAssetLibrary.Client.Services;
 
 namespace InternalAssetLibrary.Client;
 
-public sealed record UploadBatchOptions(ApiAssetCategory AudioCategory, string? Notes, IReadOnlyList<string> Tags);
+public sealed record UploadBatchOptions(ApiAssetCategory AudioCategory, string? Notes, IReadOnlyList<string> Tags, Guid? TargetFolderId = null, bool EditBeforeUpload = false);
 
 public sealed partial class UploadOptionsWindow : Window
 {
     private readonly List<string> _availableTags = [];
     private readonly List<string> _selectedTags = [];
     private Func<string, Task<string>>? _createTagAsync;
+    private IReadOnlyList<ApiAssetFolder> _folders = [];
+    private Guid? _targetFolderId;
+    private Func<Guid?, string, Task<ApiAssetFolder>>? _createFolderAsync;
 
     public UploadOptionsWindow()
     {
@@ -25,18 +28,39 @@ public sealed partial class UploadOptionsWindow : Window
         IReadOnlyList<string> filePaths,
         IReadOnlyList<string>? initialTags = null,
         IReadOnlyList<string>? availableTags = null,
-        Func<string, Task<string>>? createTagAsync = null)
+        Func<string, Task<string>>? createTagAsync = null,
+        IReadOnlyList<ApiAssetFolder>? folders = null, Guid? initialFolderId = null,
+        Func<Guid?, string, Task<ApiAssetFolder>>? createFolderAsync = null,
+        IReadOnlyList<string>? folderPaths = null, int skipped = 0)
         : this()
     {
-        var audioCount = filePaths.Count(path =>
-            MediaExtensionClassifier.TryClassify(path, out var type) && type == LocalMediaType.Audio);
-        AudioCategoryPicker.IsEnabled = audioCount > 0;
-        FileSummaryText.Text = audioCount == 0
-            ? UiLocalization.Format("已选择 {0:N0} 个文件；名称默认使用原文件名。", filePaths.Count)
-            : UiLocalization.Format(
-                "已选择 {0:N0} 个文件，其中 {1:N0} 个音频；所有音频统一选择 BGM 或音效。",
-                filePaths.Count,
-                audioCount);
+        _folders = folders ?? [];
+        _targetFolderId = initialFolderId;
+        _createFolderAsync = createFolderAsync;
+        TargetFolderText.Text = FolderPath(initialFolderId);
+        EditBeforeUploadToggle.IsEnabled = filePaths.Any(path => MediaExtensionClassifier.TryClassify(path, out var type) && type is LocalMediaType.Audio or LocalMediaType.Video);
+        var summary = UiLocalization.Format("{0:N0} 个文件", filePaths.Count);
+        if (folderPaths is { Count: > 0 })
+        {
+            FolderPreview.IsVisible = true;
+            FolderPreview.Header = UiLocalization.Format("文件夹结构 · {0:N0} 个目录", folderPaths.Count);
+            FolderPreviewText.Text = string.Join(Environment.NewLine, folderPaths.Take(12)) +
+                (folderPaths.Count > 12 ? Environment.NewLine + "…" : "");
+        }
+        if (skipped > 0) summary += " · " + UiLocalization.Format("跳过 {0:N0} 个不支持的文件", skipped);
+        FileSummaryText.Text = summary;
+        Opened += async (_, _) =>
+        {
+            try
+            {
+                var bytes = await Task.Run(() => filePaths.Sum(path => new FileInfo(path).Length));
+                FileSummaryText.Text = summary + " · " + ViewModels.CloudAssetCardViewModel.FormatSize(bytes);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // 不可访问的文件仍由上传流程逐项处理。
+            }
+        };
         _selectedTags.AddRange(TagRules.NormalizeLibrary(initialTags));
         _availableTags.AddRange(TagRules.NormalizeLibrary(
             (availableTags ?? []).Concat(_selectedTags)));
@@ -52,7 +76,7 @@ public sealed partial class UploadOptionsWindow : Window
     {
         var picker = new TagPickerWindow(
             UiLocalization.Text("选择上传标签"),
-            UiLocalization.Text("先添加标签，再从已有标签中勾选；本次选择会统一应用到所有上传素材。"),
+            UiLocalization.Text(""),
             _availableTags,
             _selectedTags,
             _createTagAsync);
@@ -89,9 +113,35 @@ public sealed partial class UploadOptionsWindow : Window
         }
 
         Close(new UploadBatchOptions(
-            AudioCategoryPicker.SelectedIndex == 1 ? ApiAssetCategory.SoundEffect : ApiAssetCategory.Bgm,
+            ApiAssetCategory.Bgm, // Wire compatibility: UI groups both legacy audio categories as 音频.
             string.IsNullOrWhiteSpace(NotesBox.Text) ? null : NotesBox.Text.Trim(),
-            tags));
+            tags, _targetFolderId, EditBeforeUploadToggle.IsChecked == true));
+    }
+
+    private async void SelectFolder_OnClick(object? sender, RoutedEventArgs args)
+    {
+        var selected = await new CloudFolderPickerWindow(_folders, _targetFolderId, new HashSet<Guid>(),
+            _createFolderAsync is null ? null : CreateFolderForUploadAsync).ShowDialog<CloudFolderSelection?>(this);
+        if (selected is null) return;
+        _targetFolderId = selected.FolderId;
+        TargetFolderText.Text = FolderPath(_targetFolderId);
+    }
+    private async Task<ApiAssetFolder> CreateFolderForUploadAsync(Guid? parentId, string name)
+    {
+        var created = await _createFolderAsync!(parentId, name);
+        _folders = _folders.Where(folder => folder.Id != created.Id).Append(created).ToArray();
+        return created;
+    }
+    private string FolderPath(Guid? id)
+    {
+        var names = new List<string>();var visited = new HashSet<Guid>();
+        while (id is { } key && visited.Add(key))
+        {
+            var folder = _folders.FirstOrDefault(item => item.Id == key);
+            if (folder is null) break;
+            names.Insert(0, folder.Name);id = folder.ParentId;
+        }
+        return UiLocalization.Text("根目录") + (names.Count == 0 ? "" : " / " + string.Join(" / ", names));
     }
 
     private void UpdateTagSelectionText()

@@ -15,7 +15,11 @@ internal sealed record ClientReleaseNotesNotice(Guid TransactionId, string Versi
 internal static class ClientUpdateCoordinator
 {
     private const int SchemaVersion = 1;
+#if ISOLATED_TEST_DISTRIBUTION
+    private const string ProductRegistrySubKey = "Software\\FengchenWD\\InternalAssetLibrary.R2Test";
+#else
     private const string ProductRegistrySubKey = "Software\\FengchenWD\\InternalAssetLibrary";
+#endif
     private const string UpdaterExecutableName = "InternalAssetLibrary.Updater.exe";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -29,6 +33,7 @@ internal static class ClientUpdateCoordinator
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(release);
+        if (!ClientReleaseSignature.Verify(release)) throw new InvalidDataException("更新清单签名无效。");
         if (!OperatingSystem.IsWindows())
         {
             throw new PlatformNotSupportedException("一键更新目前只支持 Windows 安装版。");
@@ -82,7 +87,7 @@ internal static class ClientUpdateCoordinator
             healthPath,
             targetPackage,
             rollbackPackage,
-            release.ReleaseNotes) { RecoverySnapshotDirectory = recoveryDirectory };
+            release.ReleaseNotes) { RecoverySnapshotDirectory = recoveryDirectory, SignedRelease = release };
         await WriteJsonAtomicallyAsync(transactionPath, transaction, cancellationToken);
         return new ClientUpdateLaunch(runnerPath, transactionPath);
     }
@@ -141,7 +146,7 @@ internal static class ClientUpdateCoordinator
         string currentVersion,
         CancellationToken cancellationToken = default)
     {
-        CleanupCompletedTransactionDirectories(activeTransactionId: null);
+        // Keep recovery snapshots and interrupted journals until an explicit recovery/retention action.
         var state = await ReadJsonAsync<ClientInstalledUpdateState>(
             AppPaths.InstalledUpdateStateFile,
             cancellationToken);
@@ -368,34 +373,6 @@ internal static class ClientUpdateCoordinator
         AppPaths.UpdateTransactionsDirectory,
         transactionId.ToString("N"),
         "transaction.json");
-
-    private static void CleanupCompletedTransactionDirectories(Guid? activeTransactionId)
-    {
-        if (!Directory.Exists(AppPaths.UpdateTransactionsDirectory))
-        {
-            return;
-        }
-
-        foreach (var directory in Directory.EnumerateDirectories(AppPaths.UpdateTransactionsDirectory))
-        {
-            if (activeTransactionId.HasValue &&
-                string.Equals(
-                    Path.GetFileName(directory),
-                    activeTransactionId.Value.ToString("N"),
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            try
-            {
-                Directory.Delete(directory, recursive: true);
-            }
-            catch
-            {
-            }
-        }
-    }
 
     private static void EnsurePathIsWithin(string candidate, string root, string field)
     {

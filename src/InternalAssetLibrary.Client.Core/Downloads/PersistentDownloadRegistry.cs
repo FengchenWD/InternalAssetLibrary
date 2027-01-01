@@ -53,7 +53,7 @@ public sealed class JsonPersistentDownloadRegistry : IPersistentDownloadRegistry
         {
             var state = await LoadCoreAsync(cancellationToken).ConfigureAwait(false);
             var mapping = state.Mappings.FirstOrDefault(item => item.Key == key);
-            return mapping is not null && (!requireExistingFile || File.Exists(mapping.FullPath))
+            return mapping is not null && (!requireExistingFile || IsAvailable(mapping))
                 ? mapping
                 : null;
         }
@@ -61,6 +61,37 @@ public sealed class JsonPersistentDownloadRegistry : IPersistentDownloadRegistry
         {
             _gate.Release();
         }
+    }
+
+    private static bool IsAvailable(PersistentDownloadMapping mapping)
+    {
+        try
+        {
+            var file = new FileInfo(mapping.FullPath);
+            return file.Exists && file.Length == mapping.SizeBytes;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    public async Task<Dictionary<DownloadAssetKey, string>> FindExistingAsync(
+        IReadOnlySet<DownloadAssetKey> keys, CancellationToken token = default)
+    {
+        await _gate.WaitAsync(token).ConfigureAwait(false);
+        PersistentDownloadMapping[] candidates;
+        try
+        {
+            var state = await LoadCoreAsync(token).ConfigureAwait(false);
+            candidates = state.Mappings.Where(m => keys.Contains(m.Key)).ToArray();
+        }
+        finally { _gate.Release(); }
+
+        var paths = new Dictionary<DownloadAssetKey, string>();
+        foreach (var item in candidates)
+        {
+            token.ThrowIfCancellationRequested();
+            if (IsAvailable(item)) paths[item.Key] = item.FullPath;
+        }
+        return paths;
     }
 
     public async Task RegisterAsync(

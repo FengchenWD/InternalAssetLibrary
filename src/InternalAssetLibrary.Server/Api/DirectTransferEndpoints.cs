@@ -212,6 +212,9 @@ internal static class DirectTransferEndpoints
 
         try
         {
+            var category = await store.ReadAsync(state=>state.Assets.Single(asset=>asset.Id==session.AssetId).Category,context.RequestAborted);
+            var duration = await MediaObjectValidation.ValidateAsync(objects,session.ObjectKey,session.SizeBytes,session.Sha256,category,configuration,context.RequestAborted,
+                context.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("MediaObjectValidation"));
             var quota = configuration.GetValue("Library:OriginalQuotaBytes", 107_374_182_400L);
             var result = await store.UpdateAsync(state =>
             {
@@ -229,6 +232,8 @@ internal static class DirectTransferEndpoints
                 }
 
                 asset.HasOriginal = true;
+                asset.OriginalMissing = false;
+                asset.DurationSeconds = duration;
                 asset.UpdatedAt = DateTimeOffset.UtcNow;
                 AssetDerivativeRules.ResetForCurrentVersion(asset, asset.UpdatedAt, serverThumbnailBackfill: false);
                 state.DirectUploadSessions.Remove(activeSession);

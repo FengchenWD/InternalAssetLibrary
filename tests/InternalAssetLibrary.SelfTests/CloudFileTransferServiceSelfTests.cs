@@ -22,6 +22,48 @@ internal static class CloudFileTransferServiceSelfTests
         UserVisibleInterruptedDownloadResumesWithRangeAsync().GetAwaiter().GetResult();
     public static void ExplicitDestinationsReuseVerifiedCachedBytes() =>
         ExplicitDestinationsReuseVerifiedCachedBytesAsync().GetAwaiter().GetResult();
+    public static async Task<int> CompletedPathsSurviveRestartAsync(string output)
+    {
+        Directory.CreateDirectory(output);
+        var directory = Path.Combine(Path.GetFullPath(output), "download-fixture");
+        if (Directory.Exists(directory)) throw new IOException("Fixture already exists.");
+        Directory.CreateDirectory(directory);
+        var bytes = Encoding.UTF8.GetBytes("reusable verified original");
+        var asset = Asset(Convert.ToHexString(SHA256.HashData(bytes)), bytes.LongLength, "reused.mov");
+        var requests = 0;
+        using var http = new HttpClient(new StubHandler((_, _) =>
+        {
+            requests++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) });
+        }));
+        var registryPath = Path.Combine(directory, "downloads.json");
+        PersistentDownloadMapping downloaded;
+        using (var registry = new JsonPersistentDownloadRegistry(registryPath))
+        {
+            var service = new CloudFileTransferService(new AssetLibraryApiClient(http, new Uri("https://library.example/")),
+                new PersistentDownloadPathMapper(), registry);
+            downloaded = await service.DownloadToUserDirectoryAsync(asset, Path.Combine(directory, "chosen-once"));
+        }
+        using (var registry = new JsonPersistentDownloadRegistry(registryPath))
+        {
+            var service = new CloudFileTransferService(new AssetLibraryApiClient(http, new Uri("https://library.example/")),
+                new PersistentDownloadPathMapper(), registry);
+            Equal(downloaded.FullPath, (await service.FindDownloadedAsync(asset))?.FullPath);
+            Equal(downloaded.FullPath, (await service.FindDownloadedAsync(asset))?.FullPath);
+            Equal(1, requests);
+            Equal(null, await service.FindDownloadedAsync(asset with { CurrentVersionId = Guid.NewGuid() }));
+            File.Move(downloaded.FullPath, downloaded.FullPath + ".user-moved");
+            Equal(null, await service.FindDownloadedAsync(asset));
+            Equal(1, requests);
+        }
+        var report = new { status = "PASS_COMPLETED_DOWNLOAD_REUSE", persistedPathSurvivesRegistryReload = true,
+            repeatedLookupAddsNoHttpOrFullFileHash = true, changedVersionNotReused = true,
+            missingFileNotReused = true, mockDownloadRequests = requests, productionRequests = 0 };
+        await using var file = new FileStream(Path.Combine(output, "DOWNLOAD_REUSE_RESULT.json"), FileMode.CreateNew);
+        await JsonSerializer.SerializeAsync(file, report, new JsonSerializerOptions { WriteIndented = true });
+        Console.WriteLine(JsonSerializer.Serialize(report));
+        return 0;
+    }
     public static void FailedDownloadPreservesExistingFile() =>
         FailedDownloadPreservesExistingFileAsync().GetAwaiter().GetResult();
     public static void InterruptedDownloadResumesWithRange() =>

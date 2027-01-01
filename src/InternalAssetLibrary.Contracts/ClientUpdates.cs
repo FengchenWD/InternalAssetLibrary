@@ -33,6 +33,7 @@ public sealed record ClientUpdateTransaction(
     string? ReleaseNotes)
 {
     public string? RecoverySnapshotDirectory { get; init; }
+    public ClientReleaseInfo? SignedRelease { get; init; }
 }
 
 public sealed record ClientInstalledUpdateState(

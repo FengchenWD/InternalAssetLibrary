@@ -25,10 +25,12 @@ internal sealed class CosObjectStore : IObjectStore
     private readonly bool _useHttps;
     private readonly IConfiguration _configuration;
     private readonly ILogger<CosObjectStore> _logger;
+    private readonly CosVersioningProtection _versioningProtection;
 
     public CosObjectStore(IConfiguration configuration, ILogger<CosObjectStore> logger)
     {
         _configuration = configuration;
+        _versioningProtection = new CosVersioningProtection(configuration);
         var section = configuration.GetSection("Cos");
         _appid = Required(section["AppId"], "Cos:AppId");
         _region = Required(section["Region"], "Cos:Region");
@@ -209,9 +211,7 @@ internal sealed class CosObjectStore : IObjectStore
         }
     }
 
-    public async ValueTask<Stream?> OpenReadAsync(
-        string objectKey,
-        CancellationToken cancellationToken = default)
+    public async ValueTask<Stream?> OpenReadAsync(string objectKey, CancellationToken cancellationToken = default)
     {
         var key = ValidateObjectKey(objectKey);
         cancellationToken.ThrowIfCancellationRequested();
@@ -220,9 +220,8 @@ internal sealed class CosObjectStore : IObjectStore
         var localPath = Path.Combine(tempDirectory, fileName);
         try
         {
-            await ExecuteAsync(
-                () => _client.GetObject(new GetObjectRequest(_bucket, key, tempDirectory, fileName)),
-                cancellationToken);
+            var request = new GetObjectRequest(_bucket, key, tempDirectory, fileName);
+            await ExecuteAsync(() => _client.GetObject(request), cancellationToken);
             if (!File.Exists(localPath))
             {
                 return null;
@@ -239,7 +238,12 @@ internal sealed class CosObjectStore : IObjectStore
                     BufferSize = BufferSize
                 });
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            TryDelete(localPath);
+            throw;
+        }
+        catch (Exception exception)
         {
             TryDelete(localPath);
             if (IsNotFound(exception))
@@ -300,8 +304,15 @@ internal sealed class CosObjectStore : IObjectStore
     public async Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default)
     {
         var key = ValidateObjectKey(objectKey);
+        // A failed status query must never be mistaken for an idempotent object 404.
+        await _versioningProtection.ConfirmAsync(async token =>
+        {
+            var result = await ExecuteAsync(() => _client.GetBucketVersioning(new GetBucketVersioningRequest(_bucket)), token);
+            return result.versioningConfiguration?.status;
+        }, cancellationToken);
         try
         {
+            // Deliberately never pass VersionId: permanent version deletion belongs only to the operator.
             await ExecuteAsync(() => _client.DeleteObject(new DeleteObjectRequest(_bucket, key)), cancellationToken);
         }
         catch (Exception exception) when (IsNotFound(exception))

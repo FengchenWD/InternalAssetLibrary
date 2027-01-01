@@ -18,13 +18,13 @@ $restoreArguments = @(
 )
 
 $offlineFeed = Join-Path $projectRoot 'artifacts\nuget-offline'
-$websiteOfflineFeed = Join-Path $projectRoot 'deployment\nuget-offline'
+$deploymentOfflineFeed = Join-Path $projectRoot 'deployment\nuget-offline'
 if (Test-Path -LiteralPath $offlineFeed -PathType Container) {
     $packageCache = Join-Path $projectRoot 'artifacts\nuget-packages'
     New-Item -ItemType Directory -Path $packageCache -Force | Out-Null
     $restoreArguments += @('--source', $offlineFeed, '--packages', $packageCache)
-    if (Test-Path -LiteralPath $websiteOfflineFeed -PathType Container) {
-        $restoreArguments += @('--source', $websiteOfflineFeed)
+    if (Test-Path -LiteralPath $deploymentOfflineFeed -PathType Container) {
+        $restoreArguments += @('--source', $deploymentOfflineFeed)
     }
 } else {
     $restoreArguments += '--ignore-failed-sources'

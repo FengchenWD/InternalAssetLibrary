@@ -241,8 +241,8 @@ internal static class SelfTestSuite
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Cos:Region"] = "ap-shanghai",
-                ["Cos:AppId"] = "1309349835",
-                ["Cos:Bucket"] = "ytwqsck-1309349835",
+                ["Cos:AppId"] = "1000000000",
+                ["Cos:Bucket"] = "example-library-1000000000",
                 ["Cos:SecretId"] = "test-secret-id",
                 ["Cos:SecretKey"] = "test-secret-key",
                 ["Cos:UseHttps"] = "true",
@@ -256,7 +256,7 @@ internal static class SelfTestSuite
             .GetResult();
         True(signed is not null);
         Equal("https", signed!.Url.Scheme);
-        Equal("ytwqsck-1309349835.cos.ap-shanghai.myqcloud.com", signed.Url.Host);
+        Equal("example-library-1000000000.cos.ap-shanghai.myqcloud.com", signed.Url.Host);
         Contains("q-signature=", signed.Url.Query);
         Contains("response-content-disposition=", signed.Url.Query);
         Contains("%E7%A4%BA%E4%BE%8B.mp4", signed.Url.AbsoluteUri);
@@ -278,8 +278,8 @@ internal static class SelfTestSuite
             .ValidateAndNormalize()
             .ServerAddress);
         Equal(
-            "http://10.66.66.1:5019/",
-            (new ClientSettings { ServerAddress = "http://10.66.66.1:5019" })
+            "http://10.1.2.3:5019/",
+            (new ClientSettings { ServerAddress = "http://10.1.2.3:5019" })
             .ValidateAndNormalize()
             .ServerAddress);
 

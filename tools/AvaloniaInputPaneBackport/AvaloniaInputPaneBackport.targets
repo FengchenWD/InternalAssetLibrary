@@ -1,0 +1,24 @@
+<Project>
+  <PropertyGroup>
+    <_InputPanePatchProject>$(MSBuildThisFileDirectory)AvaloniaInputPaneBackport.csproj</_InputPanePatchProject>
+  </PropertyGroup>
+  <Target Name="BackportAvaloniaInputPaneLifecycle" AfterTargets="ResolveReferences" BeforeTargets="FindReferenceAssembliesForReferences" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_InputPanePatchOutput>$(IntermediateOutputPath)avalonia-inputpane-backport/Avalonia.Win32.dll</_InputPanePatchOutput>
+      <_InputPanePatchManifest>$(IntermediateOutputPath)avalonia-inputpane-backport/manifest.json</_InputPanePatchManifest>
+    </PropertyGroup>
+    <ItemGroup>
+      <_OriginalInputPaneReference Include="@(ReferencePath)" Condition="'%(Filename)%(Extension)' == 'Avalonia.Win32.dll'" />
+      <_OriginalInputPaneCopy Include="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)%(Extension)' == 'Avalonia.Win32.dll'" />
+    </ItemGroup>
+    <Error Condition="'@(_OriginalInputPaneReference)' == ''" Text="Avalonia.Win32 reference missing; cannot safely apply reviewed lifecycle backport." />
+    <Exec Command="dotnet run --project &quot;$(_InputPanePatchProject)&quot; --configuration Release --no-launch-profile -- &quot;@(_OriginalInputPaneReference)&quot; &quot;$(_InputPanePatchOutput)&quot; &quot;$(_InputPanePatchManifest)&quot;" />
+    <ItemGroup>
+      <ReferencePath Remove="@(_OriginalInputPaneReference)" />
+      <ReferencePath Include="$(_InputPanePatchOutput)" />
+      <ReferenceCopyLocalPaths Remove="@(_OriginalInputPaneCopy)" />
+      <ReferenceCopyLocalPaths Include="$(_InputPanePatchOutput)" />
+      <Content Include="$(_InputPanePatchManifest)" Link="AVALONIA_INPUT_PANE_BACKPORT.json" TargetPath="AVALONIA_INPUT_PANE_BACKPORT.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -67,15 +67,17 @@ internal sealed class DerivativeBackfillService(
             return true;
         }, cancellationToken);
 
-    private Task<BackfillTarget?> TryAcquireAsync(CancellationToken cancellationToken) =>
-        store.UpdateAsync(state =>
+    private async Task<BackfillTarget?> TryAcquireAsync(CancellationToken cancellationToken)
+    {
+        if (!await store.ProjectAsync(state => state.Assets.Any(IsQueuedForBackfill), cancellationToken))
+        {
+            return null;
+        }
+
+        return await store.UpdateAsync(state =>
         {
             var asset = state.Assets
-                .Where(item =>
-                    item.State == AssetState.Active &&
-                    item.HasOriginal &&
-                    item.Derivatives.Thumbnail.State == DerivativeState.Queued &&
-                    item.Derivatives.Thumbnail.ServerBackfillEligible)
+                .Where(IsQueuedForBackfill)
                 .OrderBy(item => item.UploadedAt)
                 .FirstOrDefault();
             if (asset is null)
@@ -96,6 +98,14 @@ internal sealed class DerivativeBackfillService(
                 asset.Category,
                 AssetDerivativeRules.BuildObjectKey(asset, AssetDerivativeKind.Thumbnail, Guid.NewGuid()));
         }, cancellationToken);
+    }
+
+    private static bool IsQueuedForBackfill(AssetRecord asset) =>
+        asset.State == AssetState.Active &&
+        asset.HasOriginal && !asset.OriginalMissing &&
+        asset.Derivatives.Thumbnail.AssetVersionId == asset.CurrentVersionId &&
+        asset.Derivatives.Thumbnail.State == DerivativeState.Queued &&
+        asset.Derivatives.Thumbnail.ServerBackfillEligible;
 
     private async Task ProcessAsync(
         BackfillTarget target,
@@ -103,11 +113,11 @@ internal sealed class DerivativeBackfillService(
         CancellationToken cancellationToken)
     {
         var temporaryDirectory = Path.Combine(Path.GetTempPath(), $"ial-thumbnail-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(temporaryDirectory);
         var inputPath = Path.Combine(temporaryDirectory, "source" + target.Extension);
         var outputPath = Path.Combine(temporaryDirectory, "thumbnail.webp");
         try
         {
+            Directory.CreateDirectory(temporaryDirectory);
             await using (var source = await objects.OpenReadAsync(target.OriginalObjectKey, cancellationToken))
             {
                 if (source is null)
@@ -153,7 +163,7 @@ internal sealed class DerivativeBackfillService(
                 var asset = state.Assets.FirstOrDefault(item =>
                     item.Id == target.AssetId &&
                     item.CurrentVersionId == target.AssetVersionId &&
-                    item.State == AssetState.Active);
+                    item.State == AssetState.Active && item.HasOriginal && !item.OriginalMissing);
                 if (asset is null || asset.Derivatives.Thumbnail.State != DerivativeState.Processing ||
                     !asset.Derivatives.Thumbnail.ServerBackfillEligible)
                 {

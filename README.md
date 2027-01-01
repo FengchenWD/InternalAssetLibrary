@@ -1,110 +1,77 @@
-# 云汀素材管理工具
+<div align="center">
 
-这是一个面向个人创作者和小型视频制作团队的素材管理工具，目前包含 **“本地素材”**、**“共享素材”**、**“播放器”** 与 **“临时编辑器”** 等模块，并提供上传/下载任务管理和素材库管理后台。当前版本 `v1.2.0` 为首个公开测试版，主要交付平台为 Windows x64。
+<img src="src/InternalAssetLibrary.Client/Assets/internal-asset-library-rounded-128.png" width="80" alt="汀五素材管理器图标">
 
-> 本项目的设计、代码编写、测试排查和文档整理使用了 AI 辅助，并非所有代码均由作者逐行手写。
-> 自动测试和工具判断不能覆盖所有实际使用场景，请在重要素材与服务端数据有备份的前提下使用。
+# 汀五素材管理器
 
-## 本地素材模块介绍
+**在剪辑软件旁边，给音效、配乐和镜头留一个随手能搜的窗口。**
 
-本地素材模块可读取用户选择的文件夹，递归索引其中的音频、视频和图片，按文件夹、素材类型、标签及其他条件搜索与筛选。
+Windows x64　·　v3.0.0　·　本地可独立使用
 
-工具支持管理本地素材，索引本地文件夹到软件后，支持多样的素材管理，以及一键将素材文件从工具中拖拽至剪辑软件中。
+[下载安装包](https://github.com/FengchenWD/InternalAssetLibrary/releases)　 /　 [这版更新了什么](CHANGELOG.md)　 /　 [团队搭建指南](src/InternalAssetLibrary.Server/README.md)
 
-支持缩略图预览、音频波形、标记管理、批量重命名、另存为和打开文件位置。外置硬盘暂时离线时，可保留已有索引，重新连接后继续使用。
+</div>
 
-<img width="1442" height="912" alt="image" src="https://github.com/user-attachments/assets/c65cdff7-e253-4d25-98fa-c0fb5ae09812" />
+## 给这次转场找一声列车
 
+时间线刚好切到站台。你记得存过一段列车从远处开来的声音，却想不起放在哪块硬盘。
 
-## 共享素材模块介绍
+按 <kbd>Ctrl</kbd> + <kbd>F2</kbd>，搜「列车」。选中一条录音，点波形中间直接听车经过的那一刻。声音合适，就把文件拖进剪辑软件。
 
-共享素材模块用于团队成员之间的素材共享，支持云端文件夹、标签、标记、LUT、素材上传与下载，并提供权限管理、回收站及素材变更实时刷新。
+![条形视图示意，左边是音效目录，右边四段录音各有一条可定位的波形，当前正在试听列车驶过](docs/images/library.svg)
 
-生产环境使用素材库服务端管理账号、元数据和访问权限，素材文件存储于私有 COS。客户端通过短期签名地址直接传输文件。
+*界面示意，使用虚构素材名。第一次使用时，在「我的素材」里添加你常用的文件夹即可。*
 
-使用共享功能需要连接已部署的服务端并登录；本仓库同时提供服务端源码，便于自行部署。
+### 音效看波形，镜头看画面
 
-<img width="1442" height="1007" alt="image" src="https://github.com/user-attachments/assets/8fb1f5e5-2a31-40d3-a225-305c14013710" />
+- **挑配乐**　切到条形，横向拉宽窗口，波形也跟着变长。可以悬停试听，也可以选中后按空格播放或暂停。
+- **找空镜**　切到方格，把视频和图片铺开看。想找昨天刚改过的图，就按文件修改时间排序。
+- **整理硬盘**　给常用素材加标签，批量改名。移动硬盘暂时离线时，已收录的目录和标签可以保留。
 
+### 只想要火车经过的 7 秒？
 
-## 播放器模块介绍
+打开编辑模式，播放到第 5 秒按 <kbd>I</kbd>，第 12 秒按 <kbd>O</kbd>。试听选中的范围，调好音量，按 <kbd>Ctrl</kbd> + <kbd>E</kbd> 导出片段。原录音留着，下次还可以取另一段。
 
-播放器使用 libmpv，支持本地素材和云端素材预览，提供播放列表、多音轨选择、循环与随机播放、字幕、截图、逐帧查看及图片缩放等功能。
+![截取范围示意，18 秒录音中第 5 到第 12 秒高亮显示](docs/images/trim.svg)
 
-音视频可添加临时标记，方便记录剪辑时需要关注的位置。具体格式和编码是否可以正常播放，仍取决于文件本身及随软件提供的媒体组件。
+## 和搭档用同一套素材
 
-<img width="1442" height="1007" alt="image" src="https://github.com/user-attachments/assets/8f3f8140-c4ed-4b90-92b3-8e5788ba81b3" />
+一个人剪片，添加本地文件夹就够了。团队有自己的素材库服务时，填入服务地址并登录，就能在同一个窗口里找本机和团队的素材。
 
+| 你想做什么 | 在哪里操作 |
+| --- | --- |
+| 把整套音效交给搭档 | 打开「云端素材」，选好目录，点「上传文件夹」。单个素材用旁边的「上传文件」。 |
+| 先听几条，只取合适的 | 先试听云端预览。需要原件时再下载，显示「可拖出」后就可以拖到剪辑软件里。 |
+| 把同一套调色方案交给团队 | 在 LUT 库中管理本地 `.cube` 文件，或选用团队共享的 LUT。 |
+| 找回误删的素材 | 到「传输与回收站」查看仍在保留期内的项目，按权限恢复。 |
 
-## 临时编辑器模块介绍
+管理员可以在浏览器中打开 `/admin`，分配成员权限、检查缺少原件或预览的素材，并重试生成缩略图。
 
-临时编辑器面向**单个音视频文件的轻量处理**，提供单条主轨、入点/出点、音量调整、dB 精确输入、分贝表及 FFmpeg 导出。打开媒体后默认暂停，用户可先设置处理范围再播放或导出。
+## 装好后，记住这几个键
 
-它不是完整的多轨剪辑软件，适合临时截取素材、调整音量后交给后续剪辑流程使用。
+从 [Releases](https://github.com/FengchenWD/InternalAssetLibrary/releases) 选择已发布的 Windows x64 安装包。升级时先暂停传输、退出旧版，再沿用原目录安装。页面上的版本号是源码版本，安装包以 Releases 实际附件为准。
 
-<img width="1442" height="1007" alt="image" src="https://github.com/user-attachments/assets/5f3bffd7-9ce4-4459-b348-a4f32362ede6" />
+| 呼出主界面 | 呼出搜索窗口 | 软件内搜索 | 试听 / 暂停 |
+| :---: | :---: | :---: | :---: |
+| <kbd>Ctrl</kbd> + <kbd>F1</kbd> | <kbd>Ctrl</kbd> + <kbd>F2</kbd> | <kbd>Ctrl</kbd> + <kbd>K</kbd> | <kbd>Space</kbd> |
 
+前两个快捷键在汀五运行时全局生效。和剪辑软件冲突时，在「设置 → 快捷键设置」中更换或停用。
 
-## 传输任务模块介绍
+<details>
+<summary><b>给准备自行构建或搭建服务的朋友</b></summary>
 
-传输任务按**上传、下载两个列表**分别展示，支持对单个任务或当前列表中的任务暂停、继续与取消。
+使用 [global.json](global.json) 指定的 .NET 10 SDK，在仓库根目录运行 `dotnet build InternalAssetLibrary.slnx -c Release`。Windows 构建会自动应用 [输入面板修复](tools/AvaloniaInputPaneBackport/README.md)。
 
-任务记录和断点按服务端与账号隔离，重启后默认暂停，避免自动消耗流量。符合条件的 COS 分片上传和 Range 下载支持断点续传；普通 PUT 上传暂停后继续时会重新上传该文件，**并非所有传输方式都能从断点接着传**。
+- [素材库服务与管理后台](src/InternalAssetLibrary.Server/README.md) · [配置样例](deployment/.env.example)
+- [媒体组件准备](docs/MEDIA_RUNTIME.md) · 旧教程中的版本参数对应历史版本，本版使用 `pwsh -File scripts/publish-client.ps1 -Version 3.0.0`。
 
-## 管理后台与其他页面
+</details>
 
-管理员可通过客户端管理工作区或浏览器 `/admin` 管理团队用户、权限及服务端非敏感设置。服务端使用 ASP.NET Core，提供 SQLite 数据存储、迁移、备份和审计相关功能。
+<details>
+<summary><b>作者与使用许可</b></summary>
 
-设置页支持中文与 English、浅色/深色及跟随系统主题、自定义颜色和字体，以及软件更新相关设置。客户端默认跟随系统主题，并保留系统托盘等桌面功能。
+风尘WD（FengchenWD）开发，使用 AI 辅助编程和整理文档。**用汀五制作的视频无需给软件作者署名。** 请确认你有权使用和分享所选素材。
 
-<img width="1442" height="1007" alt="image" src="https://github.com/user-attachments/assets/04dff1cb-c5fa-4acf-a16e-405ba7ea208c" />
+自研代码适用 [GPL-3.0-only](LICENSES/GPL-3.0-only.txt)，并按第 7(b) 条[保留合理的原作者署名](LICENSES/AUTHOR_ATTRIBUTION.md)。作者有权授权的文档和美术资源适用 [CC BY-NC-SA 4.0](LICENSES/CC-BY-NC-SA-4.0.txt)。各类材料分别授权，第三方组件沿用各自许可。详见[授权范围](LICENSES/README.md)及[第三方声明](THIRD_PARTY_NOTICES.md)。
 
-<img width="1442" height="1007" alt="image" src="https://github.com/user-attachments/assets/f08ae2d8-2157-4673-96ce-579b121b6e0b" />
-
-<img width="1442" height="1007" alt="image" src="https://github.com/user-attachments/assets/79802600-4cb8-44c4-9f98-f5dc14850e47" />
-
-> 以下为浅色主题模式的示例界面
-> <img width="1442" height="1007" alt="image" src="https://github.com/user-attachments/assets/f4671ed1-9d56-4cba-8363-324769ef2fe3" />
-
-
-## 下载与运行相关
-
-> 当前版本为公开测试版 `v1.2.0`。macOS 尚不是本轮交付目标。
-> 请先使用非关键素材验证自己的网络、文件格式和部署环境；自动测试通过不代表所有实际环境均已验收。
-
-[项目主页](https://github.com/FengchenWD/InternalAssetLibrary) || [Windows 版本下载](https://github.com/FengchenWD/InternalAssetLibrary/releases) || [版本更新记录](CHANGELOG.md)
-
-- Windows x64 使用 `InternalAssetLibrary.Client.Setup.exe` 安装。
-- 正式安装包包含客户端及所需媒体运行库，无需为了运行客户端另行安装 .NET SDK。
-- 升级前退出旧客户端并暂停传输，沿用原安装目录覆盖安装；不要先删除用户素材或服务端数据库。
-- 安装包由维护者手动发布到 Releases，下载内容以该页面实际发布的文件为准。
-- 本地管理功能可独立使用；团队共享和账号相关功能需要可访问的素材库服务端。
-
-## 自行部署与源码构建
-
-素材库服务端及管理后台的部署步骤见 [服务端通用部署教程](docs/DEPLOYMENT.md)。教程采用通用示例，部署时需填写自己的环境配置；**不要把生产密码、永久密钥、令牌或数据库提交到仓库**。
-
-源码构建需要 `global.json` 指定的 .NET SDK。安装包构建另需 PowerShell 7、Inno Setup 6 和锁定版本的媒体运行库，见 [媒体运行库准备说明](docs/MEDIA_RUNTIME.md)。
-
-在仓库根目录执行：
-
-```powershell
-dotnet restore InternalAssetLibrary.slnx --locked-mode
-dotnet build InternalAssetLibrary.slnx -c Release --no-restore
-dotnet run --project tests/InternalAssetLibrary.SelfTests -c Release --no-restore
-```
-
-构建脚本和正式测试随源码提供；不要将自测程序当作日常使用的客户端运行。
-
-## 使用须知与许可
-
-作者：**风尘WD（FengchenWD）**。使用者应确认自己有权存储、处理和分享相关素材，妥善保护团队账号与数据；重要操作前请保留备份。
-
-本项目按材料类型分域授权，**不提供可任选其一的双重许可**：
-
-- 作者拥有并有权授权的自研代码、XAML、项目与构建文件、测试及编译产物中的自研代码部分，适用 [GNU GPL v3.0 only](LICENSES/GPL-3.0-only.txt)。允许商用、修改与收费分发；分发修改版或融合代码的作品时，须履行适用的 GPL 义务并提供对应源码。
-- 依据 GPLv3 第 7(b) 条，保留合理的原作者“风尘WD（FengchenWD）”署名，具体见 [原作者署名保留要求](LICENSES/AUTHOR_ATTRIBUTION.md)。**使用软件制作的视频无需为软件作者署名**。
-- 作者拥有并有权授权的文档、Logo、头像、图像和其他美术资源，适用 [CC BY-NC-SA 4.0](LICENSES/CC-BY-NC-SA-4.0.txt)。代码允许商用，不代表这些非商业资源也可商用；商业再分发需替换相关资源或另行取得授权。
-- 第三方依赖、字体和媒体组件继续适用各自许可，详见 [第三方组件许可与通知](THIRD_PARTY_NOTICES.md)。
-
-完整范围与分域授权说明见 [授权边界](LICENSES/README.md)。发布二进制时，还需按适用许可提供第三方组件的对应源码和必要构建材料，不能只提供本项目自研源码代替。
+</details>

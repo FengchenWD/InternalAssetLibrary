@@ -16,19 +16,14 @@
   <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" Margin="24" RowSpacing="14">
     <StackPanel>
       <TextBlock Text="选择下载目录" Classes="pageTitle" FontSize="22" />
-      <TextBlock Text="可以选择电脑中的任意文件夹，或选择已连接到素材库的具体目录。"
-                 Classes="muted"
-                 Margin="0,6,0,0"
-                 TextWrapping="Wrap" />
+      
     </StackPanel>
 
     <Border Grid.Row="1" Classes="glass" Padding="14">
       <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
         <StackPanel VerticalAlignment="Center">
           <TextBlock Text="电脑中的文件夹" FontWeight="SemiBold" />
-          <TextBlock Text="打开系统目录选择器，下载到硬盘上的指定位置。"
-                     Classes="muted"
-                     Margin="0,3,0,0" />
+          
         </StackPanel>
         <Button Grid.Column="1"
                 Classes="accent"
@@ -46,9 +41,7 @@
       <Grid RowDefinitions="Auto,*" RowSpacing="10">
         <StackPanel>
           <TextBlock Text="本地素材库目录" Classes="sectionTitle" />
-          <TextBlock Text="选择一个已连接且当前可用的具体目录。"
-                     Classes="muted"
-                     Margin="0,3,0,0" />
+          
         </StackPanel>
         <TreeView x:Name="FolderTree"
                   Grid.Row="1"

@@ -39,7 +39,7 @@ internal sealed class CapacityMonitorService(
         try
         {
             var quota = configuration.GetValue("Library:OriginalQuotaBytes", 107_374_182_400L);
-            var used = await store.ReadAsync(AdminAssetEndpoints.OriginalBytes, cancellationToken);
+            var used = await store.ProjectAsync(AdminAssetEndpoints.OriginalBytes, cancellationToken);
             var level = CapacityStatus.Level(used, quota, configuration);
             var ratio = quota <= 0 ? 0 : (double)used / quota;
             if (level == "critical")

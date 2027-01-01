@@ -103,6 +103,8 @@ internal sealed class AssetRecord
     public required string ContentHash { get; set; }
     public required string ObjectKey { get; set; }
     public bool HasOriginal { get; set; }
+    // Explicit, operator-reviewed missing/retired bytes; never inferred from a timeout.
+    public bool OriginalMissing { get; set; }
     public string? Notes { get; set; }
     public HashSet<string> Tags { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Guid? FolderId { get; set; }
@@ -114,6 +116,8 @@ internal sealed class AssetRecord
     public int Version { get; set; } = 1;
     public AssetState State { get; set; } = AssetState.Active;
     public DateTimeOffset? RecycledAt { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? RecycledByUserId { get; set; }
     public DateTimeOffset? PurgeAfter { get; set; }
     public List<AssetVersionRecord> PreviousVersions { get; set; } = [];
     public AssetDerivativesRecord Derivatives { get; set; } = new();
@@ -172,6 +176,7 @@ internal sealed class AssetVersionRecord
     public required string ContentHash { get; set; }
     public required string ObjectKey { get; set; }
     public bool HasOriginal { get; set; }
+    public bool OriginalMissing { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset PurgeAfter { get; set; }
 }
@@ -247,6 +252,7 @@ internal sealed class PendingObjectDeletionRecord
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? LastAttemptAt { get; set; }
     public int FailureCount { get; set; }
+    public string? LastError { get; set; }
 }
 
 internal sealed class LoginFailureRecord
@@ -319,9 +325,6 @@ internal static class PermissionNames
     public const string AccessSoundEffects = "assets.category.sound-effect";
     public const string AccessImages = "assets.category.image";
     public const string AccessVideos = "assets.category.video";
-    public const string ManageSiteContent = "site.content.manage";
-    public const string ManageSiteMedia = "site.media.manage";
-    public const string ReadSiteAudit = "site.audit.read";
 
     public static readonly HashSet<string> All = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -337,9 +340,6 @@ internal static class PermissionNames
         AccessSoundEffects,
         AccessImages,
         AccessVideos,
-        ManageSiteContent,
-        ManageSiteMedia,
-        ReadSiteAudit
     };
 
     public static HashSet<string> MemberDefaults() => new(All, StringComparer.OrdinalIgnoreCase);

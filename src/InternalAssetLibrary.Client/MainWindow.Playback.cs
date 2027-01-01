@@ -59,6 +59,7 @@ public sealed partial class MainWindow
     private CancellationTokenSource? _detailSeekCancellation;
     private CancellationTokenSource? _playerVisualCancellation;
     private CancellationTokenSource? _detailPreviewCancellation;
+    private PreviewAttempt? _detailStatusAttempt;
     private CancellationTokenSource? _playerLutCancellation;
     private CancellationTokenSource? _detailLutCancellation;
     private CancellationTokenSource? _playerAudioTrackCancellation;
@@ -69,7 +70,6 @@ public sealed partial class MainWindow
     private readonly SemaphoreSlim _detailPreviewGate = new(1, 1);
     private readonly SemaphoreSlim _playerVisualGate = new(1, 1);
     private Bitmap? _playerArtworkBitmap;
-    private Bitmap? _playerTimelineBitmap;
     private DetailPreviewMode _detailPreviewMode;
     private string? _detailPreviewKey;
     private string? _detailPreviewRequestedKey;
@@ -146,8 +146,13 @@ public sealed partial class MainWindow
             "INTERNAL_ASSET_LIBRARY_FFPROBE",
             AppPaths.FfprobePath));
 
+        PlayerAudioWaveform.SeekRequested += async (_, fraction) => { if (_playerPlayback.State.Duration is { } duration) await _playerPlayback.SeekAsync(TimeSpan.FromSeconds(fraction * duration.TotalSeconds)); };
         DetailVideoHost.HostReady += (_, handle) =>
             _ = BindVideoHostAsync(_detailPlayback, handle, DetailStatus);
+        BrowserVideoHost.HostReady += (_, _) => UpdateBrowserPlaybackBar();
+        BrowserPositionSlider.AddHandler(PointerPressedEvent, (_, _) => _browserSeeking = true, RoutingStrategies.Tunnel);
+        BrowserPositionSlider.AddHandler(PointerReleasedEvent, (_, _) => _browserSeeking = false, RoutingStrategies.Tunnel);
+        BrowserPositionSlider.PointerCaptureLost += (_, _) => _browserSeeking = false;
         PlayerVideoHost.HostReady += (_, handle) =>
             _ = BindVideoHostAsync(_playerPlayback, handle, PlayerStatusText);
 
@@ -181,6 +186,7 @@ public sealed partial class MainWindow
 
         _playbackInitializedAfterSettings = true;
         _suppressVolumeChange = true;
+        BrowserVolumeSlider.Value = _settings.MasterVolume;
         MasterVolumeSlider.Value = _settings.MasterVolume;
         DetailVolumeSlider.Value = _settings.MasterVolume;
         SettingsVolumeSlider.Value = _settings.MasterVolume;
@@ -306,25 +312,19 @@ public sealed partial class MainWindow
 
     private async Task OpenPlayerFilesAsync()
     {
-        var files = await RunNativePickerAsync(
-            "open-player-files",
-            () => StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = UiLocalization.Text("打开媒体文件"),
-                AllowMultiple = true,
-                FileTypeFilter = [PlayerMediaFileType]
-            }),
-            PlayerStatusText);
-        if (files is null)
+        var available = _catalog.Assets.Where(asset => asset.IsAvailable && File.Exists(asset.FullPath) && DefaultPlayerFileAssociations.SupportsPath(asset.FullPath)).ToArray();
+        var picker = new PlayerQueueAddWindow(available, openFiles: true);
+        var selection = await picker.ShowDialog<PlayerQueueAddSelection?>(this);
+        if (selection is null) return;
+        if (selection.UseFilePicker)
         {
+            var files = await RunNativePickerAsync("open-player-files", () => StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            { Title = UiLocalization.Text("打开媒体文件"), AllowMultiple = true, FileTypeFilter = [PlayerMediaFileType] }), PlayerStatusText);
+            if (files is not null) await OpenExternalFilesAsync(files.Select(file=>file.Path.LocalPath).Where(File.Exists).ToArray());
             return;
         }
-
-        await OpenExternalFilesAsync(files
-            .Select(file => file.Path.LocalPath)
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Cast<string>()
-            .ToArray());
+        var ids = selection.LocalAssetIds.ToHashSet();
+        await OpenExternalFilesAsync(available.Where(asset=>ids.Contains(asset.Id)).Select(asset=>asset.FullPath).ToArray());
     }
 
     private async void AddPlayerQueueItems_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -418,26 +418,7 @@ public sealed partial class MainWindow
             skipped);
     }
 
-    private async void PlaybackShortcuts_OnClick(object? sender, RoutedEventArgs eventArgs)
-    {
-        try
-        {
-            var updated = await new PlaybackShortcutSettingsWindow(_settings.PlaybackShortcuts)
-                .ShowDialog<PlaybackShortcutSettings?>(this);
-            if (updated is null)
-            {
-                return;
-            }
-
-            _settings = _settings with { PlaybackShortcuts = updated.ValidateAndNormalize() };
-            await SaveSettingsAsync();
-            UiLocalization.SetText(PlayerToolStatusText, "快捷键设置已保存。");
-        }
-        catch (Exception exception)
-        {
-            UiLocalization.SetText(PlayerToolStatusText, "保存快捷键失败：{0}", UserMessage(exception));
-        }
-    }
+    private void PlaybackShortcuts_OnClick(object? sender, RoutedEventArgs eventArgs) => OpenShortcutSettings();
 
     private async Task ExecutePlaybackShortcutAsync(PlaybackShortcutAction action)
     {
@@ -684,107 +665,6 @@ public sealed partial class MainWindow
         }
     }
 
-    private async void AssetCard_OnDoubleTapped(object? sender, TappedEventArgs eventArgs)
-    {
-        if (OriginatesFromCheckBox(eventArgs))
-        {
-            eventArgs.Handled = true;
-            return;
-        }
-
-        if (sender is not Border { DataContext: AssetCardViewModel asset } || !asset.IsAvailable)
-        {
-            return;
-        }
-
-        eventArgs.Handled = true;
-        try
-        {
-            if (IsProfessionalDesignFile(asset.FullPath))
-            {
-                OpenWithSystemDefault(asset.FullPath);
-                return;
-            }
-
-            NavigateTo("player");
-            await OpenPlayerItemAsync(CreateLocalPlaybackItem(asset));
-        }
-        catch (Exception exception)
-        {
-            ClientDiagnostics.WriteException("open-local-player-item", exception, isFatal: false);
-            UiLocalization.SetText(LocalSummaryText, "打开播放器失败：{0}", UserMessage(exception));
-        }
-    }
-
-    private async void CloudAssetCard_OnDoubleTapped(object? sender, TappedEventArgs eventArgs)
-    {
-        if (OriginatesFromCheckBox(eventArgs))
-        {
-            eventArgs.Handled = true;
-            return;
-        }
-
-        if (sender is not Border { DataContext: CloudAssetCardViewModel asset } || !asset.Asset.HasOriginal)
-        {
-            return;
-        }
-
-        eventArgs.Handled = true;
-        if (!await _cloudAssetOpenGate.WaitAsync(0))
-        {
-            UiLocalization.SetText(CloudSummaryText, "已有云端素材正在打开，请完成或取消目录选择后再试。");
-            return;
-        }
-
-        var cancellation = new CancellationTokenSource();
-        _cloudAssetOpenCancellation = cancellation;
-        try
-        {
-            await StopDetailPreviewAsync(savePosition: true);
-            cancellation.Token.ThrowIfCancellationRequested();
-            var localPath = await EnsureCloudAssetDownloadedAsync(
-                asset.Asset,
-                cancellationToken: cancellation.Token);
-            if (localPath is null)
-            {
-                return;
-            }
-
-            cancellation.Token.ThrowIfCancellationRequested();
-
-            if (IsProfessionalDesignFile(localPath))
-            {
-                OpenWithSystemDefault(localPath);
-                return;
-            }
-
-            NavigateTo("player");
-            await OpenPlayerItemAsync(CreateCloudPlaybackItem(asset.Asset, localPath));
-        }
-        catch (OperationCanceledException)
-        {
-            UiLocalization.SetText(CloudSummaryText, "已取消打开云端素材。");
-        }
-        catch (Exception exception)
-        {
-            ClientDiagnostics.WriteException("open-cloud-player-item", exception, isFatal: false);
-            UiLocalization.SetText(
-                CloudSummaryText,
-                "打开播放器失败：{0}",
-                UserMessage(exception));
-        }
-        finally
-        {
-            if (ReferenceEquals(_cloudAssetOpenCancellation, cancellation))
-            {
-                _cloudAssetOpenCancellation = null;
-            }
-
-            cancellation.Dispose();
-            _cloudAssetOpenGate.Release();
-        }
-    }
-
     private static bool IsProfessionalDesignFile(string path) =>
         Path.GetExtension(path).Equals(".psd", StringComparison.OrdinalIgnoreCase) ||
         Path.GetExtension(path).Equals(".ai", StringComparison.OrdinalIgnoreCase) ||
@@ -803,7 +683,7 @@ public sealed partial class MainWindow
         });
     }
 
-    private async Task BeginSelectedLocalPreviewAsync(AssetCardViewModel asset)
+    private async Task BeginSelectedLocalPreviewAsync(AssetCardViewModel asset, TimeSpan? start = null)
     {
         if (!CanUsePlaybackPreview(asset.MediaType, asset.FullPath) || !asset.IsAvailable)
         {
@@ -811,12 +691,16 @@ public sealed partial class MainWindow
             return;
         }
 
+        if (PromotePreview(asset.PreviewKey)) return;
         var item = CreateLocalPlaybackItem(asset);
         var operation = BeginDetailPreviewOperation(DetailPreviewMode.Selected, item.Key);
         try
         {
-            await OpenDetailPreviewAsync(item, operation);
+            // Collapse bursts of single clicks before entering the synchronous native decoder.
+            await Task.Delay(32, operation.CancellationToken);
+            await OpenDetailPreviewAsync(item, operation, start);
         }
+        catch (OperationCanceledException) { }
         finally
         {
             FinishDetailPreviewOperation(operation);
@@ -831,8 +715,7 @@ public sealed partial class MainWindow
         }
 
         var item = CreateLocalPlaybackItem(asset);
-        BeginHoverDetailSelection(item.Key);
-        SelectLocalAsset(asset);
+        _hoverCard = asset;
         var operation = BeginDetailPreviewOperation(DetailPreviewMode.Hover, item.Key);
         try
         {
@@ -844,7 +727,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task BeginSelectedCloudPreviewAsync(CloudAssetCardViewModel asset)
+    private async Task BeginSelectedCloudPreviewAsync(CloudAssetCardViewModel asset, TimeSpan? start = null)
     {
         if (!asset.Asset.HasOriginal || asset.Asset.Category == ApiAssetCategory.Image &&
             !IsAnimatedImage(asset.Asset.Extension))
@@ -854,9 +737,12 @@ public sealed partial class MainWindow
         }
 
         var requestedKey = $"cloud:{asset.Id:N}:{asset.Asset.CurrentVersionId:N}";
+        if (PromotePreview(requestedKey)) return;
         var operation = BeginDetailPreviewOperation(DetailPreviewMode.Selected, requestedKey);
         try
         {
+            await Task.Delay(32, operation.CancellationToken);
+            await PausePreviousPreviewAsync(operation);
             UiLocalization.SetText(DetailStatus, "正在准备预览…");
             var localPath = await TryGetCloudPreviewPathAsync(
                 asset.Asset,
@@ -866,7 +752,7 @@ public sealed partial class MainWindow
             {
                 if (IsCurrentDetailPreviewOperation(operation) && _selectedCloudAsset?.Id == asset.Id)
                 {
-                    UiLocalization.SetText(DetailStatus, "云端预览尚未缓存；可双击下载后播放。");
+                    DetailStatus.Text = BrowserFeedback.Text = "预览尚未就绪，可下载原件后播放。";
                 }
 
                 return;
@@ -884,7 +770,7 @@ public sealed partial class MainWindow
                 return;
             }
 
-            await OpenDetailPreviewAsync(CreateCloudPlaybackItem(asset.Asset, localPath), operation);
+            await OpenDetailPreviewAsync(CreateCloudPlaybackItem(asset.Asset, localPath), operation, start);
         }
         catch (OperationCanceledException)
         {
@@ -897,7 +783,8 @@ public sealed partial class MainWindow
                 UiLocalization.SetText(
                     DetailStatus,
                     "预览失败：{0}",
-                UserMessage(exception));
+                    UserMessage(exception));
+                BrowserFeedback.Text = DetailStatus.Text;
             }
         }
         finally
@@ -908,10 +795,14 @@ public sealed partial class MainWindow
 
     private async Task OpenDetailPreviewAsync(
         PlaybackItem item,
-        DetailPreviewOperation operation)
+        DetailPreviewOperation operation,
+        TimeSpan? requestedStart = null)
     {
+        var statusAttempt = AssetPreviewStatus.Begin(item.Key, PreviewRevisionFor(item.Key));
+        _detailStatusAttempt = statusAttempt;
         try
         {
+            EnsureDetailPreviewHost();
             await _detailPreviewGate.WaitAsync(operation.CancellationToken);
             try
             {
@@ -926,42 +817,28 @@ public sealed partial class MainWindow
                 }
 
                 _detailPreviewKey = item.Key;
-                var startPosition = _previewSession.Begin(item.Key);
-                await _detailPlayback.SetMutedAsync(
-                    _settings.VideoPreviewMuted && item.ShouldRenderVideo,
-                    operation.CancellationToken);
-                if (!IsCurrentDetailPreviewOperation(operation))
+                var startPosition = PreviewStart(item);
+                if (requestedStart is { } start) startPosition = start;
+                var muted = _settings.VideoPreviewMuted && item.ShouldRenderVideo;
+                // libmpv's Task-shaped methods call synchronous native APIs. Keep the existing
+                // serialized preview gate, but do not run decoder/reconfiguration on the UI.
+                var result = await Task.Run(async () =>
                 {
-                    return;
-                }
-
-                var result = await _detailPlayback.OpenAsync(
-                    item,
-                    startPosition,
-                    operation.CancellationToken);
+                    var mute = await _detailPlayback.SetMutedAsync(muted, operation.CancellationToken);
+                    return mute.Succeeded
+                        ? await _detailPlayback.OpenAsync(item, startPosition, operation.CancellationToken)
+                        : mute;
+                }, operation.CancellationToken);
                 if (!IsCurrentDetailPreviewOperation(operation))
                 {
                     return;
                 }
 
                 ShowPlaybackResult(result, DetailStatus);
+                if (!result.Succeeded) AssetPreviewStatus.Fail(statusAttempt, item.Source);
                 DetailPlaybackControls.IsVisible = result.Succeeded;
                 if (result.Succeeded)
                 {
-                    var muteResult = await _detailPlayback.SetMutedAsync(
-                        _settings.VideoPreviewMuted && item.ShouldRenderVideo,
-                        operation.CancellationToken);
-                    if (!IsCurrentDetailPreviewOperation(operation))
-                    {
-                        return;
-                    }
-
-                    ShowPlaybackResult(muteResult, DetailStatus);
-                    if (!muteResult.Succeeded)
-                    {
-                        return;
-                    }
-
                     UiLocalization.SetText(DetailStatus, "正在播放");
                     SyncDetailLutSelection();
                     await ApplyLutSelectionAsync(
@@ -978,19 +855,38 @@ public sealed partial class MainWindow
         }
         catch (OperationCanceledException)
         {
+            AssetPreviewStatus.Cancel(statusAttempt);
+        }
+        catch (Exception exception)
+        {
+            if (IsCurrentDetailPreviewOperation(operation))
+            {
+                AssetPreviewStatus.Fail(statusAttempt, item.Source);
+                ClientDiagnostics.WriteException("detail-preview", exception, false);
+                UiLocalization.SetText(DetailStatus, "预览失败：{0}", UserMessage(exception));
+            }
         }
     }
+
+    private string PreviewRevisionFor(string key) => key.StartsWith("local:", StringComparison.Ordinal) &&
+        Guid.TryParse(key[6..], out var id) && _catalog.Assets.FirstOrDefault(asset => asset.Id == id) is { } local
+            ? AssetPreviewStatus.Revision(local) : key;
 
     private DetailPreviewOperation BeginDetailPreviewOperation(
         DetailPreviewMode mode,
         string? requestedKey)
     {
+        CancelPendingHover();
+        _detailSeekCancellation?.Cancel();
+        if (mode != DetailPreviewMode.Hover) _hoverCard = null;
         CancelDetailLutSelection();
         CancelDetailAudioTrackSelection();
+        if (_detailStatusAttempt is { } previousAttempt) AssetPreviewStatus.Cancel(previousAttempt);
         var cancellation = new CancellationTokenSource();
         Interlocked.Exchange(ref _detailPreviewCancellation, cancellation)?.Cancel();
         _detailPreviewMode = mode;
         _detailPreviewRequestedKey = requestedKey;
+        if (!_shutdownStarted && !_searchPreviewOwned) UpdateRowProgress(_detailPlayback.State);
         return new DetailPreviewOperation(
             ++_detailPreviewGeneration,
             cancellation,
@@ -1081,6 +977,21 @@ public sealed partial class MainWindow
         return false;
     }
 
+    private async Task PausePreviousPreviewAsync(DetailPreviewOperation operation)
+    {
+        await _detailPreviewGate.WaitAsync(operation.CancellationToken);
+        try
+        {
+            if (IsCurrentDetailPreviewOperation(operation) &&
+                _detailPlayback.State.Status is PlaybackStatus.Loading or PlaybackStatus.Playing)
+            {
+                SaveDetailPreviewPosition();
+                await Task.Run(() => _detailPlayback.PauseAsync(operation.CancellationToken), operation.CancellationToken);
+            }
+        }
+        finally { _detailPreviewGate.Release(); }
+    }
+
     private async Task EndHoverPreviewAsync(string key)
     {
         if (_detailPreviewMode != DetailPreviewMode.Hover || _detailPreviewRequestedKey != key)
@@ -1088,22 +999,11 @@ public sealed partial class MainWindow
             return;
         }
 
-        SaveDetailPreviewPosition();
         var operation = BeginDetailPreviewOperation(DetailPreviewMode.None, null);
         try
         {
-            await _detailPreviewGate.WaitAsync(operation.CancellationToken);
-            try
-            {
-                if (IsCurrentDetailPreviewOperation(operation))
-                {
-                    await _detailPlayback.PauseAsync(operation.CancellationToken);
-                }
-            }
-            finally
-            {
-                _detailPreviewGate.Release();
-            }
+            await PausePreviousPreviewAsync(operation);
+            if (IsCurrentDetailPreviewOperation(operation)) UpdateBrowserPlaybackBar();
         }
         catch (OperationCanceledException)
         {
@@ -1114,30 +1014,9 @@ public sealed partial class MainWindow
         }
     }
 
-    private void BeginHoverDetailSelection(string key)
-    {
-        _hoverDetailSelectionKey = key;
-    }
-
-    private void CommitHoverDetailSelection()
-    {
-        _hoverDetailSelectionKey = null;
-    }
-
-    private void DiscardHoverDetailSelection() => CommitHoverDetailSelection();
-
-    private void CommitHoverDetailSelection(string key)
-    {
-        if (!string.Equals(_hoverDetailSelectionKey, key, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        CommitHoverDetailSelection();
-    }
-
     private async Task StopDetailPreviewAsync(bool savePosition)
     {
+        using var trace=WindowLifecycleDiagnostics.Phase("media.detail-stop");
         if (savePosition)
         {
             SaveDetailPreviewPosition();
@@ -1151,7 +1030,8 @@ public sealed partial class MainWindow
             {
                 if (IsCurrentDetailPreviewOperation(operation))
                 {
-                    await _detailPlayback.StopAsync(operation.CancellationToken);
+                    // mpv_command("stop") is synchronous despite the Task-shaped API.
+                    await Task.Run(()=>_detailPlayback.StopAsync(operation.CancellationToken),operation.CancellationToken);
                     _detailPreviewKey = null;
                     DetailPlaybackControls.IsVisible = SelectedDetailPlaybackKey() is not null;
                 }
@@ -1183,7 +1063,7 @@ public sealed partial class MainWindow
             _detailPlayback.State.Duration);
     }
 
-    private void CloudAssetCard_OnPointerEntered(object? sender, PointerEventArgs eventArgs)
+    private async void CloudAssetCard_OnPointerEntered(object? sender, PointerEventArgs eventArgs)
     {
         if (CloudHoverToggle.IsChecked != true || _isDragging ||
             sender is not Border { DataContext: CloudAssetCardViewModel asset } ||
@@ -1192,17 +1072,15 @@ public sealed partial class MainWindow
             return;
         }
 
+        if (sender is not Border row || !asset.Asset.HasOriginal || !HasCurrentUserPermission("assets.preview") ||
+            !await DwellAsync(row, 245) || CloudHoverToggle.IsChecked != true || !ReferenceEquals(row.DataContext, asset)) return;
         if (asset.Asset.Category == ApiAssetCategory.Image && !IsAnimatedImage(asset.Asset.Extension))
         {
+            await ShowHoverImageAsync(row, asset.Id, asset.Name, token => ResolveCloudPreviewPathAsync(asset.Asset, false, token));
             return;
         }
-
-        // Cloud hover uses a derivative proxy when available. Until it is ready,
-        // selecting the item remains non-blocking and shows its derivative state.
-        var key = $"cloud:{asset.Id:N}:{asset.Asset.CurrentVersionId:N}";
-        BeginHoverDetailSelection(key);
-        SelectCloudAsset(asset);
-        _ = BeginCloudHoverPreviewAsync(asset);
+        _hoverCard = asset;
+        await BeginCloudHoverPreviewAsync(asset);
     }
 
     private async Task BeginCloudHoverPreviewAsync(CloudAssetCardViewModel asset)
@@ -1211,12 +1089,13 @@ public sealed partial class MainWindow
         var operation = BeginDetailPreviewOperation(DetailPreviewMode.Hover, requestedKey);
         try
         {
+            await PausePreviousPreviewAsync(operation);
             var previewPath = await TryGetCloudPreviewPathAsync(
                 asset.Asset,
                 allowOriginalDownload: false,
                 cancellationToken: operation.CancellationToken);
             if (previewPath is null || !IsCurrentDetailPreviewOperation(operation) ||
-                _selectedCloudAsset?.Id != asset.Id)
+                _detailPreviewRequestedKey != requestedKey)
             {
                 return;
             }
@@ -1229,7 +1108,7 @@ public sealed partial class MainWindow
         catch (Exception exception)
         {
             if (IsCurrentDetailPreviewOperation(operation) &&
-                _selectedCloudAsset?.Id == asset.Id)
+                _detailPreviewRequestedKey == requestedKey)
             {
                 UiLocalization.SetText(
                     DetailStatus,
@@ -1251,8 +1130,9 @@ public sealed partial class MainWindow
         }
 
         var key = $"cloud:{asset.Id:N}:{asset.Asset.CurrentVersionId:N}";
+        if (sender == _hoverRow) CancelPendingHover();
+        if (_hoveredLocalAssetId == asset.Id) CloseLocalImagePreview();
         await EndHoverPreviewAsync(key);
-        CommitHoverDetailSelection(key);
     }
 
     private Task<string?> TryGetCloudPreviewPathAsync(
@@ -1263,6 +1143,7 @@ public sealed partial class MainWindow
 
     private async void DetailPlayPause_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
+        if (sender == BrowserPlayPauseButton && _detailPreviewMode == DetailPreviewMode.Hover) return;
         var selectedKey = SelectedDetailPlaybackKey();
         if (selectedKey is null)
         {
@@ -1461,6 +1342,7 @@ public sealed partial class MainWindow
 
         var normalized = Math.Clamp(Math.Round(value), 0, 100);
         _suppressVolumeChange = true;
+        BrowserVolumeSlider.Value = normalized;
         MasterVolumeSlider.Value = normalized;
         DetailVolumeSlider.Value = normalized;
         SettingsVolumeSlider.Value = normalized;
@@ -1584,7 +1466,9 @@ public sealed partial class MainWindow
     {
         try
         {
-            await Task.Delay(120, cancellation.Token);
+            var key = controller.CurrentItem?.Key;
+            await Task.Delay(isPlayer ? 120 : 55, cancellation.Token);
+            if (key == null || key != controller.CurrentItem?.Key) return;
             await controller.SeekAsync(TimeSpan.FromSeconds(Math.Max(0, seconds)), cancellation.Token);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -1611,8 +1495,9 @@ public sealed partial class MainWindow
 
     private void PlaybackUiTimer_OnTick(object? sender, EventArgs eventArgs)
     {
-        UpdatePlayerPlaybackUi(_playerPlayback.State);
-        UpdateDetailPlaybackUi(_detailPlayback.State);
+        if (PlayerPage.IsVisible) UpdatePlayerPlaybackUi(_playerPlayback.State);
+        if (_searchPreviewOwned || BrowserPlaybackBar.IsVisible || _detailWindow?.IsVisible == true)
+            UpdateDetailPlaybackUi(_detailPlayback.State);
     }
 
     private void PlayerPlayback_OnStateChanged(object? sender, PlaybackEngineStateChangedEventArgs eventArgs) =>
@@ -1661,6 +1546,17 @@ public sealed partial class MainWindow
     private void DetailPlayback_OnStateChanged(object? sender, PlaybackEngineStateChangedEventArgs eventArgs) =>
         Dispatcher.UIThread.Post(() =>
         {
+            if (_playbackDisposed || eventArgs.State.CurrentItemKey != _detailPlayback.CurrentItem?.Key) return;
+            if (_detailStatusAttempt is { } attempt && attempt.Key == eventArgs.State.CurrentItemKey && attempt.Key == _detailPreviewRequestedKey)
+            {
+                if (eventArgs.State.Status == PlaybackStatus.Failed && _detailPlayback.CurrentItem is { } item)
+                {
+                    AssetPreviewStatus.Fail(attempt, item.Source);
+                    UiLocalization.SetText(DetailStatus, "预览失败：{0}", eventArgs.State.Error);
+                }
+                else if (eventArgs.State.Status is PlaybackStatus.Playing or PlaybackStatus.Paused)
+                    AssetPreviewStatus.Complete(attempt, PreviewCondition.Ready);
+            }
             UpdateDetailPlaybackUi(eventArgs.State);
             if (eventArgs.State.Status == PlaybackStatus.Loading)
             {
@@ -1730,25 +1626,37 @@ public sealed partial class MainWindow
                 {
                     UiLocalization.SetText(
                         PlayerStatusText,
-                        "双击素材或打开媒体文件开始播放");
+                        "播放器");
                 }
 
                 break;
         }
+        UpdatePlayerQueueLayout();
+        PlayerAudioWaveform.Position = state.Duration is { TotalSeconds: > 0 } playerDuration ? state.Position.TotalSeconds / playerDuration.TotalSeconds : 0;
         var currentMediaType = _playerPlayback.CurrentItem?.MediaType;
+        PlayerAudioWaveform.IsVisible = currentMediaType == LocalMediaType.Audio;
         var supportsRangeExport = currentMediaType is LocalMediaType.Audio or LocalMediaType.Video;
         var supportsLut = currentMediaType == LocalMediaType.Video;
         PlayerLutToolsPanel.IsVisible = supportsLut;
         PlayerTrimToolsPanel.IsVisible = supportsRangeExport;
         PlayerExportWithLutToggle.IsVisible = supportsLut;
-        PlayerAudioTrackButton.IsVisible = supportsRangeExport;
+        var movingImage = supportsLut || _playerPlayback.CurrentItem?.ForceVideoOutput == true;
+        var timed = supportsRangeExport || movingImage;
+        PlayerSeekPanel.IsVisible = PlayerTimeText.IsVisible = timed;
+        PlayerPlayPauseButton.IsVisible = PlayerStopButton.IsVisible = timed;
+        PlayerVolumeLabel.IsVisible = MasterVolumeSlider.IsVisible = MasterVolumeText.IsVisible = supportsRangeExport;
+        PlaybackSpeedPicker.IsVisible = PlayerAddMarkerButton.IsVisible = timed;
+        PlayerFrameBackButton.IsVisible = PlayerFrameForwardButton.IsVisible = movingImage;
+        PlayerScreenshotButton.IsVisible = PlayerSubtitleButton.IsVisible = supportsLut;
+        PlayerMediaInfoButton.IsVisible = currentMediaType is not null;
+        PlayerAudioTrackButton.IsVisible = supportsRangeExport && PlayerAudioTracks.Count > 1;
         var showArtwork = !state.HasRenderableVideoFrame &&
                           state.Status != PlaybackStatus.Ended &&
                           PlayerArtworkImage.Source is not null;
         PlayerVideoHost.IsVisible = state.HasRenderableVideoFrame;
         PlayerEndedBackdrop.IsVisible = state.HasVideo && state.Status == PlaybackStatus.Ended;
-        PlayerArtworkViewport.IsVisible = showArtwork;
-        PlayerPlaceholder.IsVisible = !state.HasRenderableVideoFrame &&
+        PlayerArtworkViewport.IsVisible = showArtwork && currentMediaType != LocalMediaType.Audio;
+        PlayerPlaceholder.IsVisible = currentMediaType != LocalMediaType.Audio && !state.HasRenderableVideoFrame &&
                                       state.Status != PlaybackStatus.Ended &&
                                       !showArtwork;
         PlayerImageToolsPanel.IsVisible = showArtwork && IsCurrentStaticPlayerImage();
@@ -1757,6 +1665,9 @@ public sealed partial class MainWindow
 
     private void UpdateDetailPlaybackUi(PlaybackEngineState state)
     {
+        UpdateBrowserPlaybackBar();
+        if (!_searchPreviewOwned && _activePage is "local" or "shared") UpdateRowProgress(state);
+        if (_detailWindow?.IsVisible != true || SelectedDetailPlaybackKey() != state.CurrentItemKey) return;
         _suppressDetailPosition = true;
         DetailPositionSlider.Maximum = Math.Max(1, state.Duration?.TotalSeconds ?? 1);
         DetailPositionSlider.Value = Math.Clamp(
@@ -1764,6 +1675,7 @@ public sealed partial class MainWindow
             DetailPositionSlider.Minimum,
             DetailPositionSlider.Maximum);
         _suppressDetailPosition = false;
+        DetailAudioWaveform.Position = state.Duration is { TotalSeconds: > 0 } detailDuration ? state.Position.TotalSeconds / detailDuration.TotalSeconds : 0;
         DetailTimeText.Text = FormatPlaybackTime(state.Position);
         DetailPlayPauseButton.Content = state.IsPaused ||
                                         state.Status is PlaybackStatus.Paused or PlaybackStatus.Idle or PlaybackStatus.Ended
@@ -1808,7 +1720,7 @@ public sealed partial class MainWindow
         try
         {
             expectedItemKey ??= controller.CurrentItem?.Key;
-            var tracks = await controller.GetAudioTracksAsync();
+            var tracks = await Task.Run(() => controller.GetAudioTracksAsync());
             if (!StringComparer.Ordinal.Equals(controller.CurrentItem?.Key, expectedItemKey))
             {
                 return;
@@ -1828,16 +1740,17 @@ public sealed partial class MainWindow
                     [tracks.FirstOrDefault(track => track.IsDefault)?.Id ?? tracks[0].Id];
                 }
 
-                var selectionResult = await controller.SetSelectedAudioTracksAsync(
-                    selectedIds,
-                    expectedItemKey);
+                // Do not tear down an already-correct audio output on every FileLoaded event.
+                var selectionResult = selectedIds.Order().SequenceEqual(tracks.Where(track => track.IsSelected).Select(track => track.Id).Order())
+                    ? PlaybackOperationResult.Success
+                    : await Task.Run(() => controller.SetSelectedAudioTracksAsync(selectedIds, expectedItemKey));
                 if (!selectionResult.Succeeded ||
                     !StringComparer.Ordinal.Equals(controller.CurrentItem?.Key, expectedItemKey))
                 {
                     return;
                 }
 
-                tracks = await controller.GetAudioTracksAsync();
+                tracks = await Task.Run(() => controller.GetAudioTracksAsync());
                 if (!StringComparer.Ordinal.Equals(controller.CurrentItem?.Key, expectedItemKey))
                 {
                     return;
@@ -1877,6 +1790,7 @@ public sealed partial class MainWindow
                     1 => ("1 条音轨", Array.Empty<object?>()),
                     _ => ("音轨 {0}", new object?[] { tracks.Count })
                 };
+                PlayerAudioTrackButton.IsVisible = tracks.Count > 1;
                 UiLocalization.SetContent(PlayerAudioTrackButton, format, arguments);
             }
             else
@@ -2235,6 +2149,7 @@ public sealed partial class MainWindow
                     maximumEdge: 1_024,
                     cancellationToken);
             ThrowIfPlayerVisualOperationIsStale(item, generation, cancellationToken);
+            PlayerAudioWaveform.Message = artwork is null ? "音频波形不可用，请检查媒体运行时或重试。" : "";
             if (artwork is not null)
             {
                 var artworkBitmap = new Bitmap(artwork.CachePath);
@@ -2261,7 +2176,6 @@ public sealed partial class MainWindow
                 }
             }
 
-            await RefreshTimelinePreviewAsync(item, generation, cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -2270,6 +2184,7 @@ public sealed partial class MainWindow
         {
             if (item is not null && IsCurrentPlayerVisualOperation(item, generation, cancellationToken))
             {
+                PlayerAudioWaveform.Message = "音频波形生成失败：" + exception.Message;
                 UiLocalization.SetText(
                     PlayerToolStatusText,
                     "预览图生成失败：{0}",
@@ -2285,120 +2200,6 @@ public sealed partial class MainWindow
 
             Interlocked.CompareExchange(ref _playerVisualCancellation, null, cancellation);
             cancellation.Dispose();
-        }
-    }
-
-    private async Task RefreshTimelinePreviewAsync(
-        PlaybackItem item,
-        long generation,
-        CancellationToken cancellationToken)
-    {
-        ThrowIfPlayerVisualOperationIsStale(item, generation, cancellationToken);
-        var ffmpeg = _mediaThumbnailService.FfmpegAvailability;
-        if (!ffmpeg.IsAvailable || item.MediaType == LocalMediaType.Image)
-        {
-            return;
-        }
-
-        var source = new FileInfo(item.Source);
-        var cacheKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            $"timeline-v2\n{source.FullName}\n{source.LastWriteTimeUtc.Ticks}\n{source.Length}")));
-        Directory.CreateDirectory(AppPaths.MediaDerivativeCacheDirectory);
-        var path = Path.Combine(AppPaths.MediaDerivativeCacheDirectory, cacheKey + ".webp");
-        for (var attempt = 0; attempt < 2; attempt++)
-        {
-            ThrowIfPlayerVisualOperationIsStale(item, generation, cancellationToken);
-            if (File.Exists(path) && new FileInfo(path).Length == 0)
-            {
-                File.Delete(path);
-            }
-
-            if (!File.Exists(path))
-            {
-                var temporaryPath = Path.Combine(
-                    AppPaths.MediaDerivativeCacheDirectory,
-                    $".{cacheKey}.{Guid.NewGuid():N}.webp");
-                try
-                {
-                    var command = item.MediaType == LocalMediaType.Audio
-                        ? FfmpegCommandBuilder.BuildWaveform(
-                            item.Source,
-                            temporaryPath,
-                            1_800,
-                            180,
-                            ffmpegExecutable: ffmpeg.ResolvedExecutable!)
-                        : _playerPlayback.State.Duration is { } duration && duration > TimeSpan.Zero
-                            ? FfmpegCommandBuilder.BuildFilmstrip(
-                                item.Source,
-                                temporaryPath,
-                                duration,
-                                frameCount: 10,
-                                frameWidth: 240,
-                                frameHeight: 135,
-                                ffmpegExecutable: ffmpeg.ResolvedExecutable!)
-                            : null;
-                    if (command is null)
-                    {
-                        return;
-                    }
-
-                    var result = await new ProcessMediaToolRunner().RunAsync(command, cancellationToken);
-                    ThrowIfPlayerVisualOperationIsStale(item, generation, cancellationToken);
-                    if (!result.Succeeded ||
-                        !File.Exists(temporaryPath) ||
-                        new FileInfo(temporaryPath).Length == 0)
-                    {
-                        return;
-                    }
-
-                    ThrowIfPlayerVisualOperationIsStale(item, generation, cancellationToken);
-                    File.Move(temporaryPath, path, overwrite: true);
-                }
-                finally
-                {
-                    if (File.Exists(temporaryPath))
-                    {
-                        File.Delete(temporaryPath);
-                    }
-                }
-            }
-
-            Bitmap timelineBitmap;
-            try
-            {
-                ThrowIfPlayerVisualOperationIsStale(item, generation, cancellationToken);
-                timelineBitmap = new Bitmap(path);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch when (attempt == 0)
-            {
-                File.Delete(path);
-                continue;
-            }
-
-            var timelineTransferred = false;
-            try
-            {
-                ThrowIfPlayerVisualOperationIsStale(item, generation, cancellationToken);
-                var previousTimelineBitmap = _playerTimelineBitmap;
-                PlayerTimelineImage.Source = timelineBitmap;
-                _playerTimelineBitmap = timelineBitmap;
-                timelineTransferred = true;
-                DeferredUiResourceDisposer.Dispose(previousTimelineBitmap);
-                PlayerTimelinePreview.IsVisible = true;
-                PlayerToolStatusText.Text = string.Empty;
-                return;
-            }
-            finally
-            {
-                if (!timelineTransferred)
-                {
-                    timelineBitmap.Dispose();
-                }
-            }
         }
     }
 
@@ -2430,14 +2231,10 @@ public sealed partial class MainWindow
         PlayerArtworkImage.IsVisible = false;
         PlayerArtworkViewport.IsVisible = false;
         PlayerImageToolsPanel.IsVisible = false;
-        PlayerTimelineImage.Source = null;
-        PlayerTimelinePreview.IsVisible = false;
         PlayerPlaceholderGlyph.IsVisible = true;
         PlayerPlaceholderText.IsVisible = true;
         DeferredUiResourceDisposer.Dispose(_playerArtworkBitmap);
         _playerArtworkBitmap = null;
-        DeferredUiResourceDisposer.Dispose(_playerTimelineBitmap);
-        _playerTimelineBitmap = null;
     }
 
     private bool IsCurrentStaticPlayerImage() =>
@@ -3310,10 +3107,8 @@ public sealed partial class MainWindow
                 return;
             }
 
-            var result = await controller.SetLutAsync(
-                path,
-                expectedItemKey,
-                operation.CancellationToken);
+            var result = await Task.Run(() => controller.SetLutAsync(
+                path, expectedItemKey, operation.CancellationToken), operation.CancellationToken);
             if (IsCurrentLutSelection(
                     isPlayer,
                     operation,

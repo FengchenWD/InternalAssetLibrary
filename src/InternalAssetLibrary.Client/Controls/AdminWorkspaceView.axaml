@@ -5,7 +5,7 @@
     <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
       <StackPanel>
         <TextBlock Text="管理后台" Classes="pageTitle" />
-        <TextBlock Text="账号、内容、审计与服务端运行设置" Classes="muted" Margin="0,4,0,0" />
+        
       </StackPanel>
       <Button Grid.Column="1" Classes="quiet" Click="RefreshAll_OnClick">刷新</Button>
       <Button Grid.Column="2" Classes="accent" Click="OpenWebAdmin_OnClick">网页管理后台</Button>
@@ -21,26 +21,26 @@
                 <StackPanel><TextBlock Text="账号与权限" FontWeight="SemiBold" FontSize="15" /><TextBlock x:Name="AdminUserCountText" Text="读取团队账号" Classes="muted" Margin="0,5,0,0" /></StackPanel>
               </Button>
               <Button Width="250" Height="92" Margin="0,0,12,12" Padding="16" HorizontalContentAlignment="Stretch" Classes="quiet" Tag="shared" Click="NavigateModule_OnClick">
-                <StackPanel><TextBlock Text="素材与文件夹" FontWeight="SemiBold" FontSize="15" /><TextBlock Text="进入共享素材进行管理" Classes="muted" Margin="0,5,0,0" /></StackPanel>
+                <StackPanel><TextBlock Text="素材与文件夹" FontWeight="SemiBold" FontSize="15" /></StackPanel>
               </Button>
               <Button Width="250" Height="92" Margin="0,0,12,12" Padding="16" HorizontalContentAlignment="Stretch" Classes="quiet" Tag="recycle" Click="NavigateModule_OnClick">
-                <StackPanel><TextBlock Text="回收站" FontWeight="SemiBold" FontSize="15" /><TextBlock Text="查看当前账号回收内容" Classes="muted" Margin="0,5,0,0" /></StackPanel>
+                <StackPanel><TextBlock Text="回收站" FontWeight="SemiBold" FontSize="15" /></StackPanel>
               </Button>
               <Button Width="250" Height="92" Margin="0,0,12,12" Padding="16" HorizontalContentAlignment="Stretch" Classes="quiet" Tag="luts" Click="NavigateModule_OnClick">
-                <StackPanel><TextBlock Text="团队 LUT" FontWeight="SemiBold" FontSize="15" /><TextBlock Text="进入共享 LUT 管理" Classes="muted" Margin="0,5,0,0" /></StackPanel>
+                <StackPanel><TextBlock Text="团队 LUT" FontWeight="SemiBold" FontSize="15" /></StackPanel>
               </Button>
               <Button Width="250" Height="92" Margin="0,0,12,12" Padding="16" HorizontalContentAlignment="Stretch" Classes="quiet" Tag="shared" Click="NavigateModule_OnClick">
-                <StackPanel><TextBlock Text="团队标签" FontWeight="SemiBold" FontSize="15" /><TextBlock Text="在共享素材中维护标签" Classes="muted" Margin="0,5,0,0" /></StackPanel>
+                <StackPanel><TextBlock Text="团队标签" FontWeight="SemiBold" FontSize="15" /></StackPanel>
               </Button>
               <Button Width="250" Height="92" Margin="0,0,12,12" Padding="16" HorizontalContentAlignment="Stretch" Classes="quiet" Tag="2" Click="SelectAdminTab_OnClick">
                 <StackPanel><TextBlock Text="审计记录" FontWeight="SemiBold" FontSize="15" /><TextBlock x:Name="AdminAuditCountText" Text="读取最近操作" Classes="muted" Margin="0,5,0,0" /></StackPanel>
               </Button>
               <Button Width="250" Height="92" Margin="0,0,12,12" Padding="16" HorizontalContentAlignment="Stretch" Classes="quiet" Tag="3" Click="SelectAdminTab_OnClick">
-                <StackPanel><TextBlock Text="服务端设置" FontWeight="SemiBold" FontSize="15" /><TextBlock Text="非敏感设置直接生效" Classes="muted" Margin="0,5,0,0" /></StackPanel>
+                <StackPanel><TextBlock Text="服务端设置" FontWeight="SemiBold" FontSize="15" /></StackPanel>
               </Button>
             </WrapPanel>
             <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="14">
-              <TextBlock Text="COS SecretId、SecretKey、登录密码、Token 和签名地址不会在客户端管理后台显示。" Classes="muted" TextWrapping="Wrap" />
+              
             </Border>
           </StackPanel>
         </ScrollViewer>
@@ -102,7 +102,7 @@
         <ScrollViewer Margin="0,16,0,0">
           <StackPanel Spacing="16">
             <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
-              <TextBlock Text="所有允许管理员在线修改的非敏感设置" Classes="sectionTitle" VerticalAlignment="Center" />
+              
               <Button Grid.Column="1" Classes="quiet" Click="ReloadSettings_OnClick">重新读取</Button>
               <Button Grid.Column="2" Classes="accent" Click="SaveSettings_OnClick">保存并应用</Button>
             </Grid>

@@ -67,7 +67,7 @@ public static class LocalAssetSearch
             .Select(tag => tag.Trim())
             .ToArray();
         var searchTerms = (query.SearchText ?? string.Empty)
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var relativeDirectoryPath = NormalizeRelativeDirectoryPath(query.RelativeDirectoryPath);
 
         var filtered = source.Where(asset =>
@@ -81,6 +81,13 @@ public static class LocalAssetSearch
             MatchesSearch(asset, searchTerms));
 
         return Order(filtered, query.SortBy, query.SortDirection).ToArray();
+    }
+
+    public static IReadOnlyList<LocalAsset> Scope(IReadOnlyList<LocalAsset> assets, Guid? folderId, string? relativePath)
+    {
+        var directory = NormalizeRelativeDirectoryPath(relativePath);
+        return folderId is null && directory.Length == 0 ? assets :
+            assets.Where(asset => MatchesDirectory(asset, folderId, directory)).ToArray();
     }
 
     private static bool MatchesDirectory(

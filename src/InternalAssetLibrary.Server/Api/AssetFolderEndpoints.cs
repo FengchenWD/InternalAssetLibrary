@@ -19,7 +19,7 @@ internal static class AssetFolderEndpoints
     private static async Task<IResult> ListAsync(HttpContext context, IAppDataStore store)
     {
         var identity = AccessControl.RequirePermission(context, PermissionNames.BrowseAssets);
-        var folders = await store.ReadAsync(state =>
+        var folders = await store.ProjectAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             ApiCommon.RequirePermission(current, PermissionNames.BrowseAssets);
@@ -46,6 +46,7 @@ internal static class AssetFolderEndpoints
         {
             var current = ApiCommon.CurrentUser(state, identity);
             ApiCommon.RequirePermission(current, PermissionNames.BrowseAssets);
+            RequireFolderWritePermission(current);
             _ = RequireExistingFolder(state, request.ParentId);
             EnsureNameAvailable(state, request.ParentId, name);
             var folder = new AssetFolderRecord
@@ -89,6 +90,7 @@ internal static class AssetFolderEndpoints
             var current = ApiCommon.CurrentUser(state, identity);
             ApiCommon.RequirePermission(current, PermissionNames.BrowseAssets);
             var folder = RequireFolder(state, folderId);
+            RequireFolderWritePermission(current);
             EnsureNameAvailable(state, folder.ParentId, name, folder.Id);
             var priorName = folder.Name;
             folder.Name = name;
@@ -252,6 +254,13 @@ internal static class AssetFolderEndpoints
         }
 
         return result;
+    }
+
+    private static void RequireFolderWritePermission(UserRecord current)
+    {
+        if(!current.IsAdmin && !current.Permissions.Contains(PermissionNames.UploadAssets) &&
+           !current.Permissions.Contains(PermissionNames.EditOwnAssets))
+            throw new ApiException(StatusCodes.Status403Forbidden,"folder_write_forbidden","创建或重命名云端文件夹需要素材上传或编辑权限。");
     }
 
     internal static AssetFolderRecord? RequireExistingFolder(AppState state, Guid? folderId) =>

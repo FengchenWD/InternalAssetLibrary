@@ -58,6 +58,9 @@ internal static class AssetContentEndpoints
         var committed = false;
         try
         {
+            var category = await data.ReadAsync(state=>state.Assets.Single(asset=>asset.Id==assetId).Category,context.RequestAborted);
+            var duration = await MediaObjectValidation.ValidateAsync(objects,target.ObjectKey,target.SizeBytes,target.Sha256,category,configuration,context.RequestAborted,
+                context.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("MediaObjectValidation"));
             var quota = configuration.GetValue("Library:OriginalQuotaBytes", 107_374_182_400L);
             var result = await data.UpdateAsync(state =>
             {
@@ -74,6 +77,8 @@ internal static class AssetContentEndpoints
                 }
 
                 asset.HasOriginal = true;
+                asset.OriginalMissing = false;
+                asset.DurationSeconds = duration;
                 asset.UpdatedAt = DateTimeOffset.UtcNow;
                 AssetDerivativeRules.ResetForCurrentVersion(
                     asset,
@@ -114,10 +119,12 @@ internal static class AssetContentEndpoints
     {
         var identity = AccessControl.RequireUser(context);
         var replacement = ParseReplacement(context, configuration);
+        var expectedVersion = SourceReplacementConcurrency.ExpectedVersion(context);
         var target = await data.ReadAsync(state =>
         {
             var current = ApiCommon.CurrentUser(state, identity);
             var asset = OwnedActiveAsset(state, current, assetId, PermissionNames.EditOwnAssets, requireEditPermission: true);
+            SourceReplacementConcurrency.RequireVersion(asset.CurrentVersionId, expectedVersion);
             ValidateCategoryExtension(asset.Category, replacement.Extension);
             ValidateCategorySize(asset.Category, replacement.SizeBytes, configuration);
             if (!asset.HasOriginal)
@@ -142,13 +149,16 @@ internal static class AssetContentEndpoints
         var write = await PutObjectAsync(objects, target.ObjectKey, context.Request, replacement.SizeBytes, context.RequestAborted);
         if (write.SizeBytes != replacement.SizeBytes || !write.Sha256.Equals(replacement.Sha256, StringComparison.OrdinalIgnoreCase))
         {
-            await objects.DeleteAsync(target.ObjectKey, CancellationToken.None);
+            await SourceReplacementConcurrency.DiscardUncommittedAsync(data, objects, target.ObjectKey);
             throw new ApiException(StatusCodes.Status400BadRequest, "file_content_mismatch", "实际文件大小或 SHA-256 与换源声明不一致。");
         }
 
         var committed = false;
         try
         {
+            var category = await data.ReadAsync(state=>state.Assets.Single(asset=>asset.Id==assetId).Category,context.RequestAborted);
+            var duration = await MediaObjectValidation.ValidateAsync(objects,target.ObjectKey,replacement.SizeBytes,replacement.Sha256,category,configuration,context.RequestAborted,
+                context.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("MediaObjectValidation"));
             var library = configuration.GetSection("Library").Get<LibraryOptions>() ?? new();
             var result = await data.UpdateAsync(state =>
             {
@@ -158,6 +168,7 @@ internal static class AssetContentEndpoints
                 {
                     throw Conflict("asset_changed_during_upload", "上传期间素材版本已变化，请刷新后重试。");
                 }
+                SourceReplacementConcurrency.RequireVersion(asset.CurrentVersionId, expectedVersion);
 
                 if (HasStoredHash(state, replacement.Sha256) ||
                     replacement.SizeBytes > library.OriginalQuotaBytes - AdminAssetEndpoints.OriginalBytes(state))
@@ -166,31 +177,29 @@ internal static class AssetContentEndpoints
                 }
 
                 var now = DateTimeOffset.UtcNow;
-                var derivativeKeys = objectDeletions.Enqueue(
-                    state,
-                    AssetDerivativeRules.StoredObjectKeys(asset),
-                    now);
+                // Retire derivatives in the SAME commit; retain original version history
+                // using the existing recycle-retention model, as in the original release.
+                var retired = AssetDerivativeRules.StoredObjectKeys(asset).ToArray();
+                var derivativeKeys = objectDeletions.Enqueue(state,retired,now);
                 asset.PreviousVersions.Add(new AssetVersionRecord
                 {
-                    Id = asset.CurrentVersionId,
-                    Version = asset.Version,
-                    OriginalFileName = asset.OriginalFileName,
-                    Extension = asset.Extension,
-                    SizeBytes = asset.SizeBytes,
-                    ContentHash = asset.ContentHash,
-                    ObjectKey = asset.ObjectKey,
-                    HasOriginal = asset.HasOriginal,
-                    CreatedAt = asset.UpdatedAt,
-                    PurgeAfter = now.AddDays(Math.Clamp(library.RecycleRetentionDays, 1, 365))
+                    Id = asset.CurrentVersionId, Version = asset.Version,
+                    OriginalFileName = asset.OriginalFileName, Extension = asset.Extension,
+                    SizeBytes = asset.SizeBytes, ContentHash = asset.ContentHash,
+                    ObjectKey = asset.ObjectKey, HasOriginal = asset.HasOriginal,
+                    OriginalMissing = asset.OriginalMissing, CreatedAt = asset.UpdatedAt,
+                    PurgeAfter = now.AddDays(ApiCommon.RecycleDays(state, library.RecycleRetentionDays))
                 });
                 asset.CurrentVersionId = target.NewVersionId;
                 asset.Version++;
                 asset.OriginalFileName = replacement.OriginalFileName;
                 asset.Extension = replacement.Extension;
                 asset.SizeBytes = replacement.SizeBytes;
+                asset.DurationSeconds = duration;
                 asset.ContentHash = replacement.Sha256;
                 asset.ObjectKey = target.ObjectKey;
                 asset.HasOriginal = true;
+                asset.OriginalMissing = false;
                 asset.UpdatedAt = now;
                 AssetDerivativeRules.ResetForCurrentVersion(
                     asset,
@@ -222,7 +231,7 @@ internal static class AssetContentEndpoints
         {
             if (!committed)
             {
-                await TryDeleteAsync(objects, target.ObjectKey);
+                await SourceReplacementConcurrency.DiscardUncommittedAsync(data, objects, target.ObjectKey);
             }
         }
     }
@@ -254,6 +263,7 @@ internal static class AssetContentEndpoints
         {
             var current = CurrentUser(state, identity, permission);
             var asset = VisibleActiveAsset(state, current, assetId);
+            if (asset.OriginalMissing) throw Conflict("object_missing", "素材记录已保留，但原文件已确认缺失，不能预览或下载。");
             if (!asset.HasOriginal)
             {
                 throw Conflict("original_not_uploaded", "素材原文件尚未上传。");
@@ -286,6 +296,7 @@ internal static class AssetContentEndpoints
             var asset = VisibleActiveAsset(state, current, assetId);
             if (versionId == asset.CurrentVersionId)
             {
+                if (asset.OriginalMissing) throw Conflict("object_missing", "素材记录已保留，但原文件已确认缺失，不能下载。");
                 if (!asset.HasOriginal)
                 {
                     throw Conflict("original_not_uploaded", "素材原文件尚未上传。");
@@ -303,7 +314,7 @@ internal static class AssetContentEndpoints
             }
 
             var version = asset.PreviousVersions.FirstOrDefault(item =>
-                item.Id == versionId && item.HasOriginal && item.PurgeAfter > DateTimeOffset.UtcNow)
+                item.Id == versionId && item.HasOriginal && !item.OriginalMissing && item.PurgeAfter > DateTimeOffset.UtcNow)
                 ?? throw NotFound("asset_version_not_found", "素材旧版本不存在或已超过保留期。");
             return new DownloadTarget(
                 asset.Id,
@@ -481,9 +492,9 @@ internal static class AssetContentEndpoints
     }
 
     private static bool HasStoredHash(AppState state, string sha256) => state.Assets.Any(asset =>
-        asset.HasOriginal && asset.ContentHash.Equals(sha256, StringComparison.OrdinalIgnoreCase) ||
+        asset.HasOriginal && !asset.OriginalMissing && asset.ContentHash.Equals(sha256, StringComparison.OrdinalIgnoreCase) ||
         asset.PreviousVersions.Any(version =>
-            version.HasOriginal && version.ContentHash.Equals(sha256, StringComparison.OrdinalIgnoreCase)));
+            version.HasOriginal && !version.OriginalMissing && version.ContentHash.Equals(sha256, StringComparison.OrdinalIgnoreCase)));
 
     private static void PrepareRequestBody(HttpContext context, long expectedBytes)
     {

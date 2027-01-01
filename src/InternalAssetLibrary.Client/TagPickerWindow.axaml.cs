@@ -96,7 +96,7 @@ public sealed partial class TagPickerWindow : Window
 
     private async void NewTagNameBox_OnKeyDown(object? sender, KeyEventArgs eventArgs)
     {
-        if (eventArgs.Key != Key.Enter)
+        if (!ShortcutRuntime.Matches("tag.commit",eventArgs))
         {
             return;
         }

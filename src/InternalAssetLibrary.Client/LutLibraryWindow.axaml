@@ -17,10 +17,7 @@
     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
       <StackPanel>
         <TextBlock Text="LUT 库" Classes="pageTitle" FontSize="22" />
-        <TextBlock Text="连接本地 .cube 文件，或调用团队共享 LUT。LUT 不会自动判断 Log 类型。"
-                   Classes="muted"
-                   Margin="0,6,0,0"
-                   TextWrapping="Wrap" />
+        
       </StackPanel>
       <Button Grid.Column="1" Classes="quiet" Click="RefreshAll_OnClick">刷新</Button>
     </Grid>
@@ -34,10 +31,7 @@
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
             <StackPanel>
               <TextBlock Text="本地 LUT" Classes="sectionTitle" />
-              <TextBlock Text="仅保存原文件位置，不复制或修改 .cube 文件。"
-                         Classes="muted"
-                         Margin="0,4,0,0"
-                         TextWrapping="Wrap" />
+              
             </StackPanel>
             <Button Grid.Column="1" Classes="accent" Click="ConnectLocal_OnClick">连接文件</Button>
           </Grid>
@@ -110,12 +104,16 @@
         <Grid RowDefinitions="Auto,*,Auto,32">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
             <StackPanel>
-              <TextBlock Text="团队云端 LUT" Classes="sectionTitle" />
+              <TextBlock x:Name="CloudTitleText" Text="团队云端 LUT" Classes="sectionTitle" />
               <TextBlock x:Name="CloudDescriptionText"
-                         Text="所有团队成员均可下载和调用，上传者与管理员可维护。"
+                         Text=""
                          Classes="muted"
                          Margin="0,4,0,0"
                          TextWrapping="Wrap" />
+              <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,10,0,0">
+                <Button x:Name="CloudActiveTab" Classes="accent" Click="ShowActiveCloud_OnClick">团队 LUT</Button>
+                <Button x:Name="CloudRecycleTab" Classes="quiet" Click="ShowRecycledCloud_OnClick">LUT 回收站</Button>
+              </StackPanel>
             </StackPanel>
             <Button x:Name="UploadCloudButton"
                     Grid.Column="1"
@@ -153,6 +151,7 @@
                     </Border>
                     <Button Grid.Column="2"
                             Classes="quiet"
+                            IsVisible="{Binding IsActive}"
                             VerticalAlignment="Center"
                             Click="DownloadCloudToExternal_OnClick">下载</Button>
                   </Grid>
@@ -198,6 +197,18 @@
                     Margin="0"
                     IsEnabled="False"
                     Click="RecycleCloud_OnClick">移至回收站</Button>
+          </WrapPanel>
+
+          <WrapPanel x:Name="CloudRecycleActionPanel"
+                     Grid.Row="2"
+                     IsVisible="False"
+                     MinHeight="40"
+                     Margin="0,14,0,0"
+                     HorizontalAlignment="Right">
+            <Button x:Name="RestoreCloudButton" Classes="accent" Margin="0,0,8,0"
+                    IsEnabled="False" Click="RestoreCloud_OnClick">恢复</Button>
+            <Button x:Name="PermanentlyDeleteCloudButton" Classes="quiet"
+                    IsEnabled="False" Click="PermanentlyDeleteCloud_OnClick">永久删除</Button>
           </WrapPanel>
 
           <TextBlock x:Name="CloudSelectionHint"

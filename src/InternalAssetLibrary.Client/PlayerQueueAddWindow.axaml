@@ -38,21 +38,15 @@
 
   <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="24" RowSpacing="14">
     <StackPanel>
-      <TextBlock Text="加入播放队列" Classes="pageTitle" FontSize="22" />
-      <TextBlock Text="链接电脑中的媒体文件，或从已经索引的本地素材库中选择。原文件不会被复制。"
-                 Classes="muted"
-                 Margin="0,6,0,0"
-                 TextWrapping="Wrap" />
+      <TextBlock x:Name="QueuePickerTitle" Text="加入播放队列" Classes="pageTitle" FontSize="22" />
+      
     </StackPanel>
 
     <Border Grid.Row="1" Classes="glass" Padding="14">
       <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
         <StackPanel VerticalAlignment="Center">
           <TextBlock Text="电脑中的文件" FontWeight="SemiBold" />
-          <TextBlock Text="打开系统文件选择器，可一次选择多个媒体文件。"
-                     Classes="muted"
-                     Margin="0,3,0,0"
-                     TextWrapping="Wrap" />
+          
         </StackPanel>
         <Button Grid.Column="1"
                 Classes="accent"
@@ -66,10 +60,7 @@
         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
           <StackPanel>
             <TextBlock Text="本地素材库" Classes="sectionTitle" />
-            <TextBlock Text="按连接目录查找素材，单击素材即可选中或取消。"
-                       Classes="muted"
-                       Margin="0,3,0,0"
-                       TextWrapping="Wrap" />
+            
           </StackPanel>
           <TextBlock x:Name="SelectionSummaryText"
                      Grid.Column="1"
@@ -97,7 +88,7 @@
             <Grid RowDefinitions="Auto,Auto,*" RowSpacing="6">
               <StackPanel Margin="8,5,8,4">
                 <TextBlock Text="素材文件夹" FontWeight="SemiBold" />
-                <TextBlock Text="本地索引目录" Classes="muted" FontSize="10" Margin="0,2,0,0" />
+                
               </StackPanel>
 
               <Button x:Name="AllFoldersButton"

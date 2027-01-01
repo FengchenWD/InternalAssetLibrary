@@ -61,7 +61,7 @@ public sealed partial class EditorWorkspaceView : UserControl
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _timer.Tick += Timer_OnTick;
         _timer.Start();
-        SizeChanged += (_, _) => UpdateTimelineVisuals();
+        TimelineCanvas.SizeChanged += (_, _) => UpdateTimelineVisuals();
         UpdateTimelineVisuals();
     }
 
@@ -88,6 +88,98 @@ public sealed partial class EditorWorkspaceView : UserControl
         }
     }
 
+    public bool LastOpenCancelled { get; private set; }
+    public string? SourcePath => _sourcePath;
+    public TimeSpan PlaybackPosition => _playback.State.Position;
+
+    public async Task<bool> OpenForWorkspaceAsync(string path, TimeSpan position)
+    {
+        path = Path.GetFullPath(path);
+        if (!string.Equals(_sourcePath, path, StringComparison.OrdinalIgnoreCase))
+            await OpenSourceAsync(path);
+        if (!string.Equals(_sourcePath, path, StringComparison.OrdinalIgnoreCase)) return false;
+        // Pause can be acknowledged before libmpv reports the loaded file's duration.
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            if (_disposed || !string.Equals(_sourcePath, path, StringComparison.OrdinalIgnoreCase)) return false;
+            var state = _playback.State;
+            if (state.Status is PlaybackStatus.Failed or PlaybackStatus.Unavailable) return false;
+            if (state is { Status: PlaybackStatus.Playing or PlaybackStatus.Paused, Duration.TotalSeconds: > 0 })
+                break;
+            if (attempt == 199)
+            {
+                SetStatus(UiLocalization.Text("媒体加载超时，请重试。"));
+                return false;
+            }
+            await Task.Delay(50);
+        }
+        var result = await _playback.SeekAsync(TimeSpan.FromSeconds(Math.Clamp(position.TotalSeconds, 0, _duration.TotalSeconds)));
+        if (result.Succeeded) SetStatus("");
+        return result.Succeeded;
+    }
+
+    public bool WorkflowSourceLocked
+    {
+        get => !OpenEditorSourceButton.IsEnabled;
+        set
+        {
+            OpenEditorSourceButton.IsEnabled = !value;
+            OpenEditorSourceButton.IsVisible = !value;
+            StandaloneExportButton.IsVisible = !value;
+            WorkflowSourceContextText.IsVisible = value;
+            StatusText.IsVisible = !value;
+            if (!value && _sourcePath is not null) SourceNameText.Text = Path.GetFileName(_sourcePath);
+        }
+    }
+
+    public void SetWorkflowSourceInfo(string name, string context)
+    {
+        SourceNameText.Text = name;
+        WorkflowSourceContextText.Text = context;
+    }
+    public async Task<string> ExportWorkingCopyAsync(string directory, CancellationToken token = default,string? originalFileName=null)
+    {
+        if (_sourcePath is null || _duration <= TimeSpan.Zero) throw new InvalidOperationException("没有可导出的素材。");
+        Directory.CreateDirectory(directory);
+        var audio = _sourceMediaType == LocalMediaType.Audio;
+        var fileName=originalFileName ?? Path.GetFileNameWithoutExtension(_sourcePath) + "_edited" + (audio ? ".wav" : ".mp4");
+        if(fileName!=Path.GetFileName(fileName))throw new InvalidDataException("无效的导出名称。");
+        var output = Path.Combine(directory,fileName);
+        var extension=Path.GetExtension(fileName).ToLowerInvariant();
+        await _playback.PauseAsync(token);
+        var command = audio
+            ? EditorTemporaryVideoService.BuildAudioExportCommand(_sourcePath, output, _inPoint, _outPoint, _volumeDb,
+                extension==".mp3"?AudioExportPreset.Mp3:extension==".flac"?AudioExportPreset.Flac:extension is ".aac" or ".m4a"?AudioExportPreset.Aac:AudioExportPreset.Wav,AppPaths.FfmpegPath)
+            : EditorTemporaryVideoService.BuildExportCommand(_sourcePath, output, _inPoint, _outPoint, _volumeDb,extension.TrimStart('.'), _sourceWidth, _sourceHeight, _sourceFrameRate, _sourceVideoBitrateKbps, _sourceAudioBitrateKbps, AppPaths.FfmpegPath);
+        if(originalFileName is not null)
+        {
+            var args=command.Arguments.ToList();
+            if(audio)
+            {
+                var codec=extension switch {".wav"=>"pcm_s24le",".mp3"=>"libmp3lame",".flac"=>"flac",".aac" or ".m4a"=>"aac",".ogg"=>"libvorbis",".alac" or ".caf"=>"alac",".ape"=>throw new NotSupportedException("当前FFmpeg不提供APE编码；原文件未改动，未直接上传。"),_=>throw new NotSupportedException("不支持保持该音频扩展名导出。")};
+                args[args.IndexOf("-c:a")+1]=codec;
+                if(extension==".alac"){args.Insert(args.Count-1,"-f");args.Insert(args.Count-1,"ipod");}
+            }
+            else if(extension is not (".mp4" or ".mov"))
+            {
+                var flags=args.IndexOf("-movflags");if(flags>=0)args.RemoveRange(flags,2);
+                if(extension==".webm"){args[args.IndexOf("-c:v")+1]="libvpx-vp9";args[args.IndexOf("-c:a")+1]="libopus";}
+                if(extension==".wmv"){args[args.IndexOf("-c:v")+1]="wmv2";args[args.IndexOf("-c:a")+1]="wmav2";}
+                if(extension==".flv")args[args.IndexOf("-c:v")+1]="flv";
+                if(extension==".m3u8")throw new NotSupportedException("播放清单不能作为单文件编辑上传；未覆盖原素材。");
+            }
+            command=new MediaToolCommand(command.Executable,args).Validate();
+        }
+        var result = await new ProcessMediaToolRunner().RunAsync(command, token);
+        if (!result.Succeeded || !File.Exists(output) || new FileInfo(output).Length == 0)
+            throw new InvalidDataException("导出失败：" + result.StandardError);
+        var probe = await _mediaAnalyzer.ProbeAsync(output, token);
+        if (!probe.Succeeded || probe.Information?.Duration is not { } duration || duration <= TimeSpan.Zero)
+            throw new InvalidDataException("编辑输出校验失败；不会上传。");
+        _hasUnexportedChanges = false;
+        return output;
+    }
+
     public void PauseWhenHidden()
     {
         if (_playback.State.Status == PlaybackStatus.Playing)
@@ -98,18 +190,21 @@ public sealed partial class EditorWorkspaceView : UserControl
 
     public async Task ShutdownAsync()
     {
+        using var shutdownTrace=WindowLifecycleDiagnostics.Phase("editor.shutdown");
         if (_disposed)
         {
             return;
         }
 
         _disposed = true;
+        VideoHost.HostReady -= VideoHost_OnHostReady;
         _timer.Stop();
         _peakCancellation?.Cancel();
         _timelinePreviewCancellation?.Cancel();
         try
         {
-            await _playback.DisposeAsync();
+            // Match the main playback shutdown: native termination must not block the UI thread.
+            await Task.Run(async()=>await _playback.DisposeAsync());
         }
         catch (Exception exception)
         {
@@ -138,11 +233,14 @@ public sealed partial class EditorWorkspaceView : UserControl
 
     private async void VideoHost_OnHostReady(object? sender, nint handle)
     {
-        await _playback.SetVideoHostAsync(handle);
+        if (_disposed) return;
+        try { await _playback.SetVideoHostAsync(handle); }
+        catch (ObjectDisposedException) when (_disposed) { } // A queued native detach may finish during shutdown.
     }
 
     private async void OpenVideo_OnClick(object? sender, RoutedEventArgs eventArgs)
     {
+        if (WorkflowSourceLocked) { SetStatus("请先完成或取消当前编辑任务。"); return; }
         if (TopLevel.GetTopLevel(this) is not Window owner)
         {
             return;
@@ -159,6 +257,7 @@ public sealed partial class EditorWorkspaceView : UserControl
 
     private async Task OpenSourceAsync(string path)
     {
+        LastOpenCancelled = false;
         if (_disposed)
         {
             return;
@@ -187,20 +286,21 @@ public sealed partial class EditorWorkspaceView : UserControl
                 "取消").ShowDialog<bool?>(owner);
             if (confirmed != true)
             {
+                LastOpenCancelled = true;
                 return;
             }
         }
 
         try
         {
-            SetStatus("正在读取视频信息…");
+            SetStatus("正在读取媒体…");
             var probe = await _mediaAnalyzer.ProbeAsync(path);
             if (!probe.Succeeded || probe.Information?.Duration is not { } duration || duration <= TimeSpan.Zero ||
                 (mediaType == LocalMediaType.Video && !probe.Information.HasVideo) ||
                 (mediaType == LocalMediaType.Audio && probe.Information.AudioTracks.Count == 0))
             {
             SetStatus(probe.Diagnostic is null
-                ? UiLocalization.Text("无法读取视频信息。")
+                ? UiLocalization.Text("无法读取媒体信息。")
                 : probe.Diagnostic);
                 return;
             }
@@ -212,7 +312,7 @@ public sealed partial class EditorWorkspaceView : UserControl
             if (!openResult.Succeeded)
             {
                 SetStatus(openResult.Diagnostic is null
-                    ? UiLocalization.Text("播放器无法打开视频。")
+                    ? UiLocalization.Text("播放器无法打开媒体。")
                     : openResult.Diagnostic);
                 return;
             }
@@ -247,10 +347,20 @@ public sealed partial class EditorWorkspaceView : UserControl
 
             SourceNameText.Text = Path.GetFileName(path);
             VideoHost.IsVisible = mediaType == LocalMediaType.Video;
-            EmptyPreviewText.IsVisible = mediaType == LocalMediaType.Audio;
-            EmptyPreviewText.Text = mediaType == LocalMediaType.Audio
-                ? "音频正在播放；下方时间轴显示波形"
-                : "打开一个本地视频开始处理";
+            EmptyPreviewText.IsVisible = false;
+            // 音频直接在主波形上裁剪，视频保留画面下方的时间轴。
+            var audio = mediaType == LocalMediaType.Audio;
+            if (audio && VideoTimelineHost.Child is not null)
+            {
+                VideoTimelineHost.Child = null;
+                EditorStage.Children.Add(TimelineCanvas);
+            }
+            else if (!audio && VideoTimelineHost.Child is null)
+            {
+                EditorStage.Children.Remove(TimelineCanvas);
+                VideoTimelineHost.Child = TimelineCanvas;
+            }
+            VideoTimelinePanel.IsVisible = !audio;
             MediaInfoText.Text = UiLocalization.Format(
                 "格式 {0}  时长 {1}  音频流 {2} 条",
                 probe.Information.FormatName ?? UiLocalization.Text("视频文件"),
@@ -259,9 +369,7 @@ public sealed partial class EditorWorkspaceView : UserControl
             UpdateTrimLabels();
             TimeText.Text = $"{FormatTime(TimeSpan.Zero)} / {FormatTime(_duration)}";
             TimelineTimeText.Text = FormatTime(TimeSpan.Zero);
-            SetStatus(mediaType == LocalMediaType.Audio
-                ? "已打开临时音频。不会创建或保存工程文件。"
-                : "已打开临时视频。不会创建或保存工程文件。");
+            SetStatus("");
             await _playback.SetVolumeAsync(DbToPlaybackVolume(_volumeDb));
             QueuePeakAnalysis(probe.Information.AudioTracks.FirstOrDefault()?.StreamIndex ?? -1);
             QueueTimelinePreview(mediaType, duration);
@@ -270,7 +378,7 @@ public sealed partial class EditorWorkspaceView : UserControl
         catch (Exception exception)
         {
             ClientDiagnostics.WriteException("editor-open-video", exception, isFatal: false);
-            SetStatus(UiLocalization.Format("打开视频失败：{0}", exception.Message));
+            SetStatus(UiLocalization.Format("打开媒体失败：{0}", exception.Message));
         }
     }
 
@@ -640,33 +748,38 @@ public sealed partial class EditorWorkspaceView : UserControl
     private void Workspace_OnDragOver(object? sender, DragEventArgs eventArgs)
     {
         var files = eventArgs.DataTransfer.TryGetFiles()?.ToArray() ?? [];
-        eventArgs.DragEffects = files.Any(file => MediaExtensionClassifier.TryClassify(file.Name, out var type) &&
+        eventArgs.DragEffects = !WorkflowSourceLocked && files.Any(file => MediaExtensionClassifier.TryClassify(file.Name, out var type) &&
                                                    type is LocalMediaType.Video or LocalMediaType.Audio)
             ? DragDropEffects.Copy
             : DragDropEffects.None;
+        eventArgs.Handled = true;
     }
 
     private async void Workspace_OnDrop(object? sender, DragEventArgs eventArgs)
     {
-        var path = eventArgs.DataTransfer.TryGetFiles()?.Select(file => file.TryGetLocalPath()).FirstOrDefault(path => path is not null);
+        eventArgs.Handled = true;
+        if (WorkflowSourceLocked) { if(TopLevel.GetTopLevel(this) is Window owner)OperationFeedback.Report(owner,"当前编辑任务已锁定素材，请先完成或取消任务。");return; }
+        var path = eventArgs.DataTransfer.TryGetFiles()?.Select(file => file.TryGetLocalPath()).FirstOrDefault(path => path is not null && MediaExtensionClassifier.TryClassify(path,out var kind) && kind is LocalMediaType.Audio or LocalMediaType.Video);
         if (path is not null)
         {
-            await OpenSourceAsync(path);
+            try{await OpenSourceAsync(path);}
+            catch(Exception error){ClientDiagnostics.WriteException("editor-drop",error,isFatal:false);if(TopLevel.GetTopLevel(this) is Window owner)OperationFeedback.Report(owner,"打开拖入媒体失败："+error.Message);}
         }
+        else if(TopLevel.GetTopLevel(this) is Window owner)OperationFeedback.Report(owner,"无法接收：编辑器只支持本地音频或视频文件。");
     }
 
-    private async void Workspace_OnKeyDown(object? sender, KeyEventArgs eventArgs)
+    private void Workspace_OnKeyDown(object? sender, KeyEventArgs eventArgs) { } // main scope dispatcher owns app keys
+    public Task PausePreviewForSearchAsync() => _playback.PauseAsync();
+    public async Task ExecuteShortcutAsync(string command)
     {
-        if (eventArgs.Source is TextBox ||
-            eventArgs.Source is Control control && control.FindAncestorOfType<TextBox>() is not null)
+        switch(command)
         {
-            return;
-        }
-
-        if (eventArgs.Key == Key.Space)
-        {
-            eventArgs.Handled = true;
-            await PlayPause_OnKeyAsync();
+            case "editor.play": await PlayPause_OnKeyAsync(); break;
+            case "editor.in": SetTrimPoint(true); break;
+            case "editor.out": SetTrimPoint(false); break;
+            case "editor.mute": await _playback.SetMutedAsync(!_playback.IsMuted); break;
+            case "editor.open": OpenVideo_OnClick(null,new RoutedEventArgs()); break;
+            case "editor.export": ExportVideo_OnClick(null,new RoutedEventArgs()); break;
         }
     }
 
@@ -703,7 +816,7 @@ public sealed partial class EditorWorkspaceView : UserControl
 
     private void Timer_OnTick(object? sender, EventArgs eventArgs)
     {
-        if (_sourcePath is null)
+        if (_sourcePath is null || !IsEffectivelyVisible)
         {
             return;
         }
@@ -812,11 +925,11 @@ public sealed partial class EditorWorkspaceView : UserControl
                         ? StringComparison.OrdinalIgnoreCase
                         : StringComparison.Ordinal))
                 {
-                    await Dispatcher.UIThread.InvokeAsync(() => SetStatus(
+                    await Dispatcher.UIThread.InvokeAsync(() => { SetStatus(
                         UiLocalization.Format("时间线预览生成失败：{0}",
                             string.IsNullOrWhiteSpace(result.StandardError)
                             ? UiLocalization.Format("FFmpeg 退出代码 {0}", result.ExitCode)
-                                : result.StandardError.Trim())));
+                                : result.StandardError.Trim())); });
                 }
                 return;
             }
@@ -844,6 +957,7 @@ public sealed partial class EditorWorkspaceView : UserControl
         }
         catch (Exception exception)
         {
+            await Dispatcher.UIThread.InvokeAsync(() => SetStatus(exception.Message));
             ClientDiagnostics.WriteException("editor-timeline-preview", exception, isFatal: false);
         }
         finally
@@ -876,6 +990,10 @@ public sealed partial class EditorWorkspaceView : UserControl
         TimelinePlayhead.IsVisible = true;
         TimelineInHandle.IsVisible = true;
         TimelineOutHandle.IsVisible = true;
+        var height = TimelineCanvas.Bounds.Height;
+        TimelineFilmstrip.Height = TimelineClipBar.Height = Math.Max(0, height - 32);
+        TimelineInHandle.Height = TimelineOutHandle.Height = Math.Max(0, height - 16);
+        TimelinePlayhead.Height = height;
         TimelineFilmstrip.Width = width;
         var left = width * _inPoint.TotalSeconds / _duration.TotalSeconds;
         var right = width * _outPoint.TotalSeconds / _duration.TotalSeconds;

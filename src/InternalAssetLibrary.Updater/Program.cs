@@ -28,7 +28,7 @@ internal static class Program
             _ = MessageBoxW(
                 0,
                 $"自动更新未能完成。软件会尽量恢复到可用版本。\n\n诊断文件：\n{logPath}",
-                "云汀素材管理工具更新失败",
+                "汀五素材管理器更新失败",
                 0x00000010);
             return 1;
         }

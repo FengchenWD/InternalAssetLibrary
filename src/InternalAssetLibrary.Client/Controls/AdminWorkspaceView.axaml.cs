@@ -56,7 +56,7 @@ public sealed partial class AdminWorkspaceView : UserControl
             ApplyUsers(await usersTask);
             ApplyAudit(await auditTask);
             ApplySettings(await settingsTask);
-            AdminStatusText.Text = "管理数据已刷新。客户端不会读取或显示任何云服务密钥。";
+            AdminStatusText.Text = "";
         }
         catch (Exception exception)
         {

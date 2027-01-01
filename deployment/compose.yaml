@@ -4,7 +4,7 @@ services:
     build:
       context: ..
       dockerfile: deployment/Dockerfile
-    image: internal-asset-library-server:1.2.0
+    image: internal-asset-library-server:3.0.0
     restart: unless-stopped
     env_file: .env
     environment:

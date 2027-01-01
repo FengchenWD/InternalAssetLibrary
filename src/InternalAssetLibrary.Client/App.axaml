@@ -26,6 +26,7 @@
   <Application.Styles>
     <FluentTheme DensityStyle="Compact" />
     <StyleInclude Source="avares://Avalonia.Controls.ColorPicker/Themes/Fluent/Fluent.xaml" />
+    <StyleInclude Source="avares://InternalAssetLibrary.Client/Styles/WindowChrome.axaml" />
 
     <Style Selector="Window">
       <Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif" />
@@ -65,11 +66,6 @@
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="8" />
-    </Style>
-
-    <Style Selector="Border.assetTile:pointerover">
-      <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
-      <Setter Property="BorderThickness" Value="2" />
     </Style>
 
     <Style Selector="Border.mediaBadge">
@@ -289,7 +285,7 @@
 
     <Style Selector="Button.contextNav">
       <Setter Property="MinHeight" Value="42" />
-      <Setter Property="Width" Value="200" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
     </Style>
 
     <Style Selector="Button.viewMode">

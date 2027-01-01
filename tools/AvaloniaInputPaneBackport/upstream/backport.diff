@@ -1,0 +1,29 @@
+--- Avalonia-11.3.7/WindowsInputPane.cs
++++ Avalonia-11.3.7-inputpane-lifecycle-backport/WindowsInputPane.cs
+@@ -52,6 +52,9 @@
+ 
+     private void OnStateChanged(bool showing, UnmanagedMethods.RECT? prcInputPaneScreenLocation)
+     {
++        if (_disposed)
++            return;
++
+         var oldState = (OccludedRect, State);
+         OccludedRect = prcInputPaneScreenLocation.HasValue
+             ? ScreenRectToClient(prcInputPaneScreenLocation.Value)
+@@ -76,7 +79,6 @@
+         if (_disposed)
+             return; 
+         _disposed = true;
+-        _windowImpl = null!;
+         if (_inputPane is not null)
+         {
+             if (_cookie != 0)
+@@ -87,6 +89,8 @@
+             _inputPane.Dispose();
+             _inputPane = null;
+         }
++        _windowImpl = null!;
++
+         // Suppress finalization.
+         GC.SuppressFinalize(this);
+     }

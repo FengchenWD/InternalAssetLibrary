@@ -174,7 +174,6 @@ internal static class MediaCoreSelfTests
         Contains("_suppressPlayerQueueSelection", window);
         Contains("PlayerQueueList.SelectedIndex = -1", window);
         Contains("DeferredUiResourceDisposer.Dispose(previousArtworkBitmap)", window);
-        Contains("DeferredUiResourceDisposer.Dispose(previousTimelineBitmap)", window);
         Contains("_thumbnail = null;\n        OnPropertyChanged(nameof(Thumbnail));", localCard);
         Contains("OnPropertyChanged(nameof(ShowPlaceholder));\n        DeferredUiResourceDisposer.Dispose(thumbnail);", localCard);
         Contains("_thumbnail = null;\n        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));", cloudCards);
@@ -185,8 +184,7 @@ internal static class MediaCoreSelfTests
             window.IndexOf("private async void PlayerScreenshot_OnClick", StringComparison.Ordinal)];
         True(clearPlayerVisuals.IndexOf("PlayerArtworkImage.Source = null", StringComparison.Ordinal) <
              clearPlayerVisuals.IndexOf("DeferredUiResourceDisposer.Dispose(_playerArtworkBitmap)", StringComparison.Ordinal));
-        True(clearPlayerVisuals.IndexOf("PlayerTimelineImage.Source = null", StringComparison.Ordinal) <
-             clearPlayerVisuals.IndexOf("DeferredUiResourceDisposer.Dispose(_playerTimelineBitmap)", StringComparison.Ordinal));
+        True(!window.Contains("RefreshTimelinePreviewAsync", StringComparison.Ordinal));
         Contains("QueuePlaybackSettingsSave();", window);
         Contains("TimeSpan.FromMilliseconds(350)", window);
         Contains("cancellationToken: operation.CancellationToken", window);

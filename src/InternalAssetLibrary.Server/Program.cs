@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using System.Reflection;
 using System.Threading.RateLimiting;
 using InternalAssetLibrary.Contracts;
 using InternalAssetLibrary.Server.Api;
@@ -38,6 +39,9 @@ if (args.Contains("--database-status") || args.Contains("--database-migrate"))
     }));
     return;
 }
+
+var protection = new MigrationProtection(builder.Configuration);
+builder.Services.AddSingleton(protection);
 
 if (!builder.Environment.IsDevelopment())
 {
@@ -95,12 +99,16 @@ switch (objectProvider)
 builder.Services.AddSingleton<ObjectDeletionOutbox>();
 builder.Services.AddSingleton<ClientReleaseProvider>();
 builder.Services.AddSingleton<ServerSettingsService>();
+builder.Services.AddSingleton<BackupRunStatus>();
 builder.Services.AddSingleton<ILibraryChangePublisher, SignalRLibraryChangePublisher>();
 builder.Services.AddSingleton<ILibraryChangeNotifier, BestEffortLibraryChangeNotifier>();
-builder.Services.AddHostedService<DevelopmentDataCleanupService>();
-builder.Services.AddHostedService<DerivativeBackfillService>();
+if (protection.BusinessTasksEnabled)
+{
+    builder.Services.AddHostedService<DevelopmentDataCleanupService>();
+    builder.Services.AddHostedService<DerivativeBackfillService>();
+}
 builder.Services.AddHostedService<CapacityMonitorService>();
-builder.Services.AddHostedService<DirectUploadCleanupService>();
+if (protection.BusinessTasksEnabled) builder.Services.AddHostedService<DirectUploadCleanupService>();
 if (metadataProvider == "sqlite")
 {
     builder.Services.AddHostedService<SqliteBackupService>();
@@ -142,6 +150,7 @@ builder.Services.AddRateLimiter(options =>
 });
 
 var app = builder.Build();
+protection.LogStatus(app.Logger);
 var webRootPath = app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot");
 static async Task SendFileOrNotFoundAsync(HttpContext context, string path)
 {
@@ -183,7 +192,7 @@ app.Use(async (context, next) =>
     context.Response.Headers.ContentSecurityPolicy =
         "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; " +
         "style-src-attr 'unsafe-inline'; " +
-        $"connect-src 'self' {websocketOrigin}; frame-src https://player.bilibili.com https://www.bilibili.com; " +
+        $"connect-src 'self' {websocketOrigin}; frame-src 'none'; " +
         "object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
     await next();
 });
@@ -222,13 +231,16 @@ app.MapGet("/healthz", async (
     CancellationToken cancellationToken) =>
 {
     var objectStorageAvailable = await objects.IsAvailableAsync(cancellationToken);
-    var status = await store.ReadAsync(state => new
+    var status = await store.ProjectAsync(state => new
     {
         status = objectStorageAvailable ? "healthy" : "degraded",
+        product = "asset-library-api",
+        version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
         storage = store.StorageKind,
         objectStorage = objects.StorageKind,
         objectStorageAvailable,
         schemaVersion = state.SchemaVersion,
+        maintenanceProtection = protection.Status,
         utc = DateTimeOffset.UtcNow
     }, cancellationToken);
     return objectStorageAvailable

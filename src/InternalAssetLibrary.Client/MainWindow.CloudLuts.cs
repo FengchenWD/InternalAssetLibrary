@@ -108,7 +108,7 @@ public sealed partial class MainWindow
 
     private void CloudLutSelectAll_OnChanged(object? sender, RoutedEventArgs eventArgs)
     {
-        if (_isUpdatingCloudLutSelection || CloudLutSelectAllCheckBox.IsChecked is not { } isChecked)
+        if (_isUpdatingCloudLutSelection || !CloudLutSelectAllCheckBox.IsEnabled)
         {
             return;
         }
@@ -116,9 +116,10 @@ public sealed partial class MainWindow
         _isUpdatingCloudLutSelection = true;
         try
         {
+            var select = !SharedCloudLuts.All(lut => lut.IsSelected);
             foreach (var lut in SharedCloudLuts)
             {
-                lut.IsSelected = isChecked;
+                lut.IsSelected = select;
             }
         }
         finally
@@ -153,6 +154,8 @@ public sealed partial class MainWindow
             CloudLutSelectionSummaryText,
             selectedCount == 0 ? "未选择 LUT" : "已选 {0:N0} 个 LUT",
             selectedCount);
+        CloudLutViewModePanel.IsVisible = _cloudCategoryFilterIndex == 5 && selectedCount > 0;
+        ArrangeCloudToolbar();
         BatchDownloadCloudLutsButton.IsEnabled =
             !_isCloudLutBatchOperationRunning && selectedCount > 0 && _api is not null;
     }
@@ -299,7 +302,7 @@ public sealed partial class MainWindow
         int Succeeded,
         int Skipped,
         int Failed,
-        int DerivativeWarnings);
+        int DerivativeWarnings, int Cancelled = 0);
 
     private sealed record CloudFolderUploadRoot(
         string Name,

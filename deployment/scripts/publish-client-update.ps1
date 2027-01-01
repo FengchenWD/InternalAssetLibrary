@@ -16,6 +16,20 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Version -eq '2.0.0') {
+    if (-not $PSBoundParameters.ContainsKey('MinimumCompatibleVersion')) {
+        throw 'v2.0.0 requires an explicitly reviewed -MinimumCompatibleVersion; do not default the compatibility floor to 2.0.0 and exclude existing clients.'
+    }
+    if ([string]::IsNullOrWhiteSpace($ReleaseNotes)) {
+        $changelogPath = Join-Path $PSScriptRoot '../../CHANGELOG.md'
+        $changelogText = [IO.File]::ReadAllText($changelogPath, [Text.UTF8Encoding]::new($false))
+        $notes = [regex]::Match($changelogText, '(?ms)^## 2\.0\.0[^\r\n]*\r?\n(.*?)(?=^## |\z)')
+        if (-not $notes.Success -or [string]::IsNullOrWhiteSpace($notes.Groups[1].Value)) {
+            throw 'The v2.0.0 changelog section is missing or empty.'
+        }
+        $ReleaseNotes = $notes.Groups[1].Value.Trim()
+    }
+}
 if ([version]($Version.Split('-')[0]) -ge [version]'1.1.1' -and [string]::IsNullOrWhiteSpace($SigningKeyPath)) {
     throw 'Version 1.1.1 and later require -SigningKeyPath. The private key stays on the release machine and must not be uploaded.'
 }

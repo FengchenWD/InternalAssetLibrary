@@ -6,6 +6,11 @@ namespace InternalAssetLibrary.Contracts;
 public static class ClientReleaseSignature
 {
     public const string PublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1JskSJck7qN7Qw/USkbWw6qCJFyCzzLfHpEZ6tRaq5j0anG1GpI84u0rv8kNEVL47NFqi1yFMRJeXZwnT42gag==";
+#if ISOLATED_TEST_DISTRIBUTION
+    public const string VerificationPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXXMpMFBNES13vjlhc43RhvQalj+tLmeMbbyIssEuMl/4bA+DkoeEREWWoUsJY/arA8ITXHTDjdYYNayG95ixHA==";
+#else
+    public const string VerificationPublicKey = PublicKey;
+#endif
 
     public static byte[] Payload(ClientReleaseInfo release)
     {
@@ -22,7 +27,7 @@ public static class ClientReleaseSignature
         writer.Flush(); return output.ToArray();
     }
 
-    public static bool Verify(ClientReleaseInfo release, string publicKey = PublicKey)
+    public static bool Verify(ClientReleaseInfo release, string publicKey = VerificationPublicKey)
     {
         if (string.IsNullOrWhiteSpace(release.Signature)) return false;
         try

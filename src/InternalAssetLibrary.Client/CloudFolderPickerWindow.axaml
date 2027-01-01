@@ -17,24 +17,24 @@
           Background="{DynamicResource SurfaceBrush}"
           BorderBrush="{DynamicResource BorderBrush}"
           BorderThickness="1">
-    <Grid RowDefinitions="Auto,Auto,*,Auto">
+    <Grid RowDefinitions="Auto,Auto,*,Auto,Auto,Auto">
       <TextBlock x:Name="TitleText"
                  Text="选择云端文件夹"
                  Classes="sectionTitle" />
       <TextBlock x:Name="DescriptionText"
                  Grid.Row="1"
                  Margin="0,6,0,14"
-                 Text="选择目标目录；根目录表示不放入任何文件夹。"
+                 Text=""
                  Classes="muted"
                  TextWrapping="Wrap" />
 
-      <ListBox x:Name="FolderList"
+      <TreeView x:Name="FolderList"
                Grid.Row="2"
                ItemsSource="{Binding Choices}"
                SelectionChanged="FolderList_OnSelectionChanged"
                DoubleTapped="FolderList_OnDoubleTapped">
-        <ListBox.ItemTemplate>
-          <DataTemplate DataType="{x:Type vm:CloudFolderChoiceViewModel}">
+        <TreeView.ItemTemplate>
+          <TreeDataTemplate DataType="{x:Type vm:CloudFolderChoiceViewModel}" ItemsSource="{Binding Children}">
             <Grid MinHeight="42" ColumnDefinitions="Auto,*" Margin="4,2">
               <PathIcon Width="18"
                         Height="18"
@@ -44,25 +44,25 @@
               <TextBlock Grid.Column="1"
                          Margin="10,0,0,0"
                          VerticalAlignment="Center"
-                         Text="{Binding DisplayPath}"
+                         ToolTip.Tip="{Binding DisplayPath}" Text="{Binding Name}"
                          TextTrimming="CharacterEllipsis" />
             </Grid>
-          </DataTemplate>
-        </ListBox.ItemTemplate>
-      </ListBox>
+          </TreeDataTemplate>
+        </TreeView.ItemTemplate>
+      <TreeView.Styles><Style Selector="TreeViewItem"><Setter Property="IsExpanded" Value="True" /></Style></TreeView.Styles></TreeView>
 
-      <StackPanel Grid.Row="3"
-                  Margin="0,16,0,0"
-                  Orientation="Horizontal"
-                  HorizontalAlignment="Right"
-                  Spacing="8">
-        <Button Classes="quiet" Click="Cancel_OnClick">取消</Button>
-        <Button x:Name="ConfirmButton"
+      <TextBlock x:Name="SelectedPathText" Grid.Row="3" Margin="0,12,0,0" TextWrapping="Wrap" MaxLines="2" />
+      <TextBlock x:Name="StatusText" Grid.Row="4" TextWrapping="Wrap" Classes="muted" />
+      <Grid Grid.Row="5" Margin="0,16,0,0" ColumnDefinitions="Auto,*,Auto,Auto">
+        <Button x:Name="CreateFolderButton" Classes="quiet" IsVisible="False"
+                Click="CreateFolder_OnClick">新建文件夹</Button>
+        <Button Grid.Column="2" Classes="quiet" Click="Cancel_OnClick">取消</Button>
+        <Button x:Name="ConfirmButton" Grid.Column="3" Margin="8,0,0,0"
                 Classes="accent"
                 MinWidth="110"
                 IsEnabled="False"
-                Click="Confirm_OnClick">选择</Button>
-      </StackPanel>
+                Click="Confirm_OnClick">确认目标文件夹</Button>
+      </Grid>
     </Grid>
   </Border>
 </Window>
