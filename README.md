@@ -8,7 +8,7 @@
 
 Windows x64　·　v3.0.0　·　本地可独立使用
 
-[下载安装包](https://github.com/FengchenWD/InternalAssetLibrary/releases)　 /　 [这版更新了什么](CHANGELOG.md)　 /　 [团队搭建指南](src/InternalAssetLibrary.Server/README.md)
+[下载客户端安装包](https://github.com/FengchenWD/InternalAssetLibrary/releases)　 /　 [更新日志](CHANGELOG.md)　 /　 [云端服务搭建指南](src/InternalAssetLibrary.Server/README.md)
 
 </div>
 
